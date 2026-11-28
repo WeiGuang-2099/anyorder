@@ -8,8 +8,9 @@ and weights that no draw takes. The stand-ins of the oversell and of the
 write skew come after them, in the same order. Editors of the tests' own
 that draw before their first call follow, then the editors that may
 stop after a refusal: they break no invariant and are held to their
-control, as is the oversell of two units. Shrinking comes last, held
-against every schedule that the draws of a failure allow.
+control, as is the oversell of two units. Shrinking follows, held
+against every schedule that the draws of a failure allow, and what each
+stand-in leaves in its serial orders comes last.
 """
 
 import collections
@@ -1259,3 +1260,29 @@ def test_failure_of_three_stand_ins_shrinks_within_the_draws_it_made(
     # it does where nothing is drawn.
     assert _shrunk_over(build(), range(100)) == (
         ends, candidates, dropped, above)
+
+
+_CAS_OF_THREE = _limited(lost_update.cas(3), 12)
+
+
+@pytest.mark.parametrize(
+    "scenario,control",
+    [
+        (lost_update.choosing(3, *_MOSTLY), _CAS_OF_THREE),
+        (lost_update.overwriting(3, *_MOSTLY), _CAS_OF_THREE),
+        (lost_update.guessing(3, *_MOSTLY), _CAS_OF_THREE),
+        (lost_update.quitting(3, *_MOSTLY), _CAS_OF_THREE),
+        (oversell.choosing(1, 3, *_MOSTLY), oversell.atomic(1, 3)),
+        (oversell.choosing(2, 3, *_MOSTLY), oversell.atomic(2, 3)),
+        (write_skew.choosing(3, *_MOSTLY), write_skew.atomic(3)),
+    ],
+    ids=["choosing", "overwriting", "guessing", "quitting",
+         "oversell-of-one-unit", "oversell-of-two-units", "write-skew"])
+def test_stand_in_leaves_what_its_control_leaves_in_every_serial_order(
+    scenario, control
+):
+    # Whatever it draws. So where a stand-in fails the check against its
+    # control, a schedule made it fail, and the check says of these
+    # agents what the oracle would say of them. The control of the lost
+    # update goes through the guard, as every run of it does.
+    assert _serial_values(oracle.held_to(scenario, control)) == {0}
