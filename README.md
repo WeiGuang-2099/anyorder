@@ -38,6 +38,9 @@ Early. What works today:
   state that no serial order of the agents leaves, whether or not it broke
   an invariant. Its verdict can be one more invariant of a scenario, so
   that such a failure is searched for, shrunk and written like any other.
+* A check against a control. A scenario whose agents draw is held to the
+  serial orders of its control, which does not draw: a run fails where it
+  leaves a state that no serial order of the control leaves.
 * Exact values. For a small scenario whose agents draw from written
   weights, the chance of a failing run is worked out as a fraction: under
   uniform random scheduling, with the agents one after another or in
@@ -46,6 +49,10 @@ Early. What works today:
 * Example scenarios, an oversell, a lost update and a write skew, each
   with a control that must pass. The write skew also has a fix that must
   fail.
+* Stand-ins for a model on each example: scripted agents that draw what
+  they do next, at each decision, between the control's way and a mistake.
+  They choose the naive tool, or after a refused compare-and-set they
+  overwrite, guess the next version or give up.
 
 Agents are scripted Python for now. Model calls, fault injection and
 adapters for agent frameworks are not built yet.
@@ -233,6 +240,11 @@ entries do, so both writes go through.
   left, `shrink.shrink` shrinks it and a trace file holds it. The agents
   of that scenario act as they did, and a run ends with an error where
   one of them asks for a draw.
+  `oracle.held_to` takes a scenario and its control and gives the
+  scenario back with another invariant of the end: the state the run left
+  is the outcome of some serial order of the control. The agents are the
+  scenario's own and may draw: the serial orders that are run are the
+  control's.
 * `solve` works out the chance of a failing run as an exact fraction, for
   a scenario whose agents draw from written distributions. A failure is a
   broken invariant. `solve.uniform` gives it under a uniform choice among
@@ -288,6 +300,29 @@ fix. The examples are in `anyorder/scenarios`:
   fix that fails: the doctors write different entries, so no write is
   refused. The control looks at the other entries and writes its own in
   one call.
+
+Each example also has a stand-in for a model, the lost update four. A
+stand-in is a scripted agent that draws what it does next from two ways
+with a weight each, the control's way first and a mistake second. It
+draws at each decision, after the result that the decision goes by, as a
+model answers after each tool result. The builders take the two weights
+as `right` and `wrong`.
+
+* `lost_update.choosing`: an editor that draws its write after each read,
+  the compare-and-set or the naive write. `lost_update.overwriting`,
+  `lost_update.guessing` and `lost_update.quitting` write with the
+  compare-and-set and draw after a refusal. Each reads again or makes its
+  mistake: the first stores the lines it had read, with its own line
+  added, by the naive write, the second asks again at the next version
+  with those lines, and the third stops.
+* `oversell.choosing`: a buyer that reads the stock and, if any is left,
+  draws the reserve call or the naive pair of calls.
+* `write_skew.choosing`: a doctor that reads the rota and, if it may
+  leave, draws the call that looks at the others or the naive call.
+
+The control of a stand-in is the control of its example. An editor that
+stops after a refusal loses no line and breaks no invariant, so its
+failures are those of `oracle.held_to` with the control.
 
 A tool takes and returns the values a call carries: None, booleans,
 integers, finite floats, strings, lists, tuples, dicts with string keys
@@ -445,7 +480,8 @@ its world needs none.
   lines, each a line of its own: two that add the same text can lose an
   update that it does not see. Nor does it see an editor that stops after
   a refused write, which loses no line and never adds its own. The
-  serial-equivalence oracle sees both.
+  serial-equivalence oracle sees both where the editors do not draw, and
+  `oracle.held_to` sees the stand-in that may stop, which draws.
 * The write skew reads the whole rota in one call, so it does not show a
   doctor that reads the entries one at a time. No compare-and-set is
   refused in it, so what its compare-and-set doctor does after a refusal
@@ -536,6 +572,43 @@ its world needs none.
 * A tool's error is kept as the text Python gives it. That text can
   differ between versions of Python, and then a file that holds one does
   not replay on the other version.
+* A stand-in is a script with two ways at each decision and weights that
+  whoever builds it gives. It is no model, and its values say nothing of
+  one. A weight that is no positive integer is refused where the first
+  draw is made, and not when the scenario is built.
+* The stand-ins use the tools the examples have. Only the lost update
+  has a compare-and-set that is refused: a reserve that gets nothing and a
+  doctor that is declined end their agent. So only that example has
+  stand-ins that act after a refusal. A refusal is the tool's False, and
+  an error of the tool is none: after it an editor that draws after a
+  refusal reads again and draws nothing, as the control does, and like
+  the control it does not end on a compare-and-set that raises every
+  time. The editor that chooses its write draws again after that read,
+  and ends once it draws the naive write. An editor that stops after a
+  refusal and one that takes the refused write for done make the same
+  calls, and one stand-in stands for both. The stand-in of the write skew
+  takes the one call that looks at the others for the right way. None
+  makes the same refused call again, and nothing bounds a run: every
+  stand-in ends because its world lets it.
+* `oracle.held_to` is not the serial-equivalence oracle, which goes by
+  the serial orders of the scenario's own agents. Agents that leave
+  another state than their control when they run one after another fail
+  the check in a serial order, and such a failure says nothing of a
+  schedule. They can also pass it under a schedule that happens to leave
+  a state of the control. As with `oracle.judged`, a shrunk run breaks
+  the same check and can leave another state than the run it came from.
+  The check asks the scenario's own snapshot at the end of a run that
+  broke nothing before, and a scenario held twice has two checks of one
+  name. The stand-ins leave what their controls leave in every serial
+  order, whatever they draw, which a test asks of each. The two scenarios
+  must differ in their agents only, which is not checked. The demo
+  searches and replays no stand-in.
+* Where agents draw at each decision, the value of the scheduler that
+  knows every draw to come counts the places at which one wrong draw is
+  enough, and those grow fast with the number of agents. `solve.clairvoyant`
+  tries every schedule under every table, which for three such editors
+  is more runs than a test can wait for. So no test asks it for that
+  value, or for that of three doctors.
 * The example worlds are synthetic. Nothing here has been run against a
   real agent framework or a real model.
 
