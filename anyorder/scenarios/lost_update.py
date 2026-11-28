@@ -13,6 +13,13 @@ line by its text. That is a rule for editors that only add lines, each a
 line of its own, as these do. It does not see an editor that stops after a
 refused write: no line is lost, one was never added. The
 serial-equivalence oracle sees that.
+
+Three more editors are stand-ins for a model: scripted editors that draw
+what they do next, at each decision, from two ways with a weight each.
+The first way is the control's and the second is a mistake. One chooses
+its write after each read, one answers a refused write with the naive
+write, and one answers it by asking again at the next version. Each makes
+a scenario with a bug, whose control is the compare-and-set editor.
 """
 
 from __future__ import annotations
@@ -74,6 +81,93 @@ async def cas_editor(ctx: scheduler.AgentContext) -> None:
             return
 
 
+def choosing_editor(right: int, wrong: int) -> scheduler.Agent:
+    """Gives an editor that chooses its write anew after each read.
+
+    Args:
+        right: The weight of the compare-and-set at each draw.
+        wrong: The weight of the naive write.
+    """
+    request = (("write_if", right), ("write", wrong))
+
+    async def editor(ctx: scheduler.AgentContext) -> None:
+        # As the compare-and-set editor, but for the write it draws. The
+        # naive write always goes through, so this ends where that one
+        # ends.
+        while True:
+            version, lines = await ctx.call("read")
+            mine = (*lines, ctx.name)
+            if await ctx.draw(request) == "write":
+                await ctx.call("write", lines=mine)
+                return
+            wrote = await ctx.call("write_if", version=version, lines=mine)
+            if wrote is True:
+                return
+
+    return editor
+
+
+def overwriting_editor(right: int, wrong: int) -> scheduler.Agent:
+    """Gives an editor that may answer a refused write with the naive one.
+
+    After each refusal it draws whether it reads again or stores the
+    lines it had read, with its own line added, whatever the version is.
+
+    Args:
+        right: The weight of reading again at each draw.
+        wrong: The weight of the naive write.
+    """
+    request = (("read", right), ("write", wrong))
+
+    async def editor(ctx: scheduler.AgentContext) -> None:
+        while True:
+            version, lines = await ctx.call("read")
+            mine = (*lines, ctx.name)
+            wrote = await ctx.call("write_if", version=version, lines=mine)
+            if wrote is True:
+                return
+            # Only False is a refusal. After a tool that raised, the
+            # editor reads again and draws nothing, as the control does.
+            if wrote is False and await ctx.draw(request) == "write":
+                await ctx.call("write", lines=mine)
+                return
+
+    return editor
+
+
+def guessing_editor(right: int, wrong: int) -> scheduler.Agent:
+    """Gives an editor that may answer a refused write with a guess.
+
+    After each refusal it draws whether it reads again or asks again at
+    the next version, with the lines it read before.
+
+    Args:
+        right: The weight of reading again at each draw.
+        wrong: The weight of the guess.
+    """
+    request = (("read", right), ("next", wrong))
+
+    async def editor(ctx: scheduler.AgentContext) -> None:
+        # A guess follows a refusal, and a refused write was asked at a
+        # version below the document's. So a guess is never above that
+        # version, which goes up only with a write that went through, and
+        # this ends on a document that does not raise, as the
+        # compare-and-set editor does. Only False is a refusal: after a
+        # tool that raised, the editor reads again and draws nothing.
+        version, lines = await ctx.call("read")
+        while True:
+            wrote = await ctx.call(
+                "write_if", version=version, lines=(*lines, ctx.name))
+            if wrote is True:
+                return
+            if wrote is False and await ctx.draw(request) == "next":
+                version += 1
+            else:
+                version, lines = await ctx.call("read")
+
+    return editor
+
+
 def no_line_lost(document: Document) -> str | None:
     """Fails when a line the document once held is no longer in it."""
     lost = [line for line in document.held if line not in document.lines]
@@ -105,6 +199,48 @@ def naive(editors: int = 2) -> scheduler.Scenario:
 def cas(editors: int = 2) -> scheduler.Scenario:
     """The control: editors that write with a compare-and-set."""
     return _scenario("lost-update-cas", cas_editor, editors)
+
+
+def choosing(
+    editors: int = 2, right: int = 1, wrong: int = 1
+) -> scheduler.Scenario:
+    """A stand-in: editors that draw which write they use.
+
+    Args:
+        editors: How many editors.
+        right: The weight of the compare-and-set at each draw.
+        wrong: The weight of the naive write.
+    """
+    return _scenario(
+        "lost-update-choosing", choosing_editor(right, wrong), editors)
+
+
+def overwriting(
+    editors: int = 2, right: int = 1, wrong: int = 1
+) -> scheduler.Scenario:
+    """A stand-in: editors that draw what they do after a refused write.
+
+    Args:
+        editors: How many editors.
+        right: The weight of reading again at each draw.
+        wrong: The weight of the naive write of what was read before.
+    """
+    return _scenario(
+        "lost-update-overwriting", overwriting_editor(right, wrong), editors)
+
+
+def guessing(
+    editors: int = 2, right: int = 1, wrong: int = 1
+) -> scheduler.Scenario:
+    """A stand-in: editors that draw what they do after a refused write.
+
+    Args:
+        editors: How many editors.
+        right: The weight of reading again at each draw.
+        wrong: The weight of asking again at the next version.
+    """
+    return _scenario(
+        "lost-update-guessing", guessing_editor(right, wrong), editors)
 
 
 def _scenario(

@@ -1,0 +1,570 @@
+"""Checks the stand-ins: scripted agents that draw what they do next.
+
+A count of the tests' own comes first, over every schedule and every
+outcome of every draw. The stand-ins of the lost update follow: with two
+editors each value is worked out by hand, and with three it is held
+against that count. Then a seeded search, a trace file written by hand
+and weights that no draw takes.
+"""
+
+import dataclasses
+import fractions
+import itertools
+from typing import Any
+
+import pytest
+
+from anyorder import explore
+from anyorder import scheduler
+from anyorder import solve
+from anyorder import tracefile
+from anyorder.scenarios import lost_update
+
+Fraction = fractions.Fraction
+
+# The weights of the right way and of the wrong one: the right way is
+# drawn one time in two, nine times in ten, and one time in four.
+_EVEN = (1, 1)
+_MOSTLY = (9, 1)
+_SELDOM = (1, 3)
+_WEIGHTS = [_EVEN, _MOSTLY, _SELDOM]
+_WEIGHT_IDS = ["one-in-two", "nine-in-ten", "one-in-four"]
+
+_E1, _E2 = "editor-1", "editor-2"
+# A failure of two editors that choose their write, as a trace file holds
+# it: line 1 opens it, each editor reads the empty document and draws
+# right after, editor-1 writes with the compare-and-set, and editor-2
+# stores its own line with the naive write. Line 8 holds the violation,
+# seen at the fourth call.
+_CHOICE = (
+    '{"$tuple": [{"$tuple": ["write_if", 1]}, {"$tuple": ["write", 1]}]}')
+_CHOSEN_LINES = (
+    '{"kind": "anyorder-trace", "version": 2, '
+    '"scenario": "lost-update-choosing"}',
+    '{"kind": "step", "agent": "editor-1", "tool": "read", "args": {}, '
+    '"result": {"$tuple": [0, {"$tuple": []}]}}',
+    '{"kind": "draw", "agent": "editor-1", "request": ' + _CHOICE + ', '
+    '"value": "write_if"}',
+    '{"kind": "step", "agent": "editor-2", "tool": "read", "args": {}, '
+    '"result": {"$tuple": [0, {"$tuple": []}]}}',
+    '{"kind": "draw", "agent": "editor-2", "request": ' + _CHOICE + ', '
+    '"value": "write"}',
+    '{"kind": "step", "agent": "editor-1", "tool": "write_if", '
+    '"args": {"version": 0, "lines": {"$tuple": ["editor-1"]}}, '
+    '"result": true}',
+    '{"kind": "step", "agent": "editor-2", "tool": "write", '
+    '"args": {"lines": {"$tuple": ["editor-2"]}}, "result": null}',
+    '{"kind": "end", "violation": {"invariant": "no-line-lost", '
+    '"message": "the document held editor-1 and now holds only editor-2", '
+    '"step": 4}}',
+)
+
+
+class _StepLimitError(scheduler.SchedulerError):
+    """A run made more calls than its test allows."""
+
+
+class _Limited:
+    """A world that refuses the call after the last one it allows.
+
+    A stand-in reads again after a refused write, as a control does, and
+    one that handled a refusal wrongly might never end. The scheduler
+    passes its own errors on and gives them to no agent, so such a run
+    fails its test where it would hang it.
+    """
+
+    def __init__(self, world: Any, calls: int) -> None:
+        self._world = world
+        self._left = calls
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._world, name)
+        if not callable(value):
+            return value
+
+        def tool(**args: Any) -> Any:
+            if not self._left:
+                raise _StepLimitError(f"no call is left for {name!r}")
+            self._left -= 1
+            return value(**args)
+
+        return tool
+
+
+def _limited(scenario: scheduler.Scenario, calls: int) -> scheduler.Scenario:
+    """The scenario with a world that allows this many calls in a run."""
+    return dataclasses.replace(
+        scenario, make_world=lambda: _Limited(scenario.make_world(), calls))
+
+
+class _FirstWays:
+    """A policy and a sampler in one, for the count below.
+
+    It follows a script of decisions, each the name of an agent or the
+    outcome of a draw. Past the script it takes the first way at every
+    fork and keeps the ways the fork had, each with its weight: the
+    agents that waited count one each.
+    """
+
+    def __init__(self, script: tuple[Any, ...]) -> None:
+        self._script = list(script)
+        self.forks: list[tuple[bool, list[tuple[Any, int]]]] = []
+
+    def choose(self, moment: scheduler.Moment) -> str:
+        return self._take(True, [(name, 1) for name in moment.waiting])
+
+    def sample(self, agent: str, request: Any, moment: scheduler.Moment) -> Any:
+        return self._take(False, list(request))
+
+    def _take(self, chosen: bool, ways: list[tuple[Any, int]]) -> Any:
+        if self._script:
+            return self._script.pop(0)
+        self.forks.append((chosen, ways))
+        return ways[0][0]
+
+
+def _counted(
+    scenario: scheduler.Scenario, script: tuple[Any, ...] = ()
+) -> tuple[Fraction, Fraction, int]:
+    """Counts the runs of a scenario that follow a script, one by one.
+
+    One run is made for each run there is, with nothing of the solver.
+    A run that took the first way at each fork past the script is worth
+    1 if it broke an invariant and 0 otherwise. Going back along it,
+    each fork is worth what its ways are worth: at a draw their mean by
+    weight, at a choice their mean under uniform scheduling and their
+    largest under the best scheduler that sees what has happened.
+
+    Returns:
+        The uniform value, the adaptive value, and the number of
+        choices and draws of the longest run.
+    """
+    walk = _FirstWays(script)
+    run = scheduler.run(scenario, walk, walk)
+    uniform = adaptive = Fraction(run.violation is not None)
+    longest = len(script) + len(walk.forks)
+    firsts = [ways[0][0] for _, ways in walk.forks]
+    for at in reversed(range(len(walk.forks))):
+        chosen, ways = walk.forks[at]
+        start = (*script, *firsts[:at])
+        uniforms, adaptives = [uniform], [adaptive]
+        for way, _ in ways[1:]:
+            one, best, deep = _counted(scenario, (*start, way))
+            uniforms.append(one)
+            adaptives.append(best)
+            longest = max(longest, deep)
+        weights = [weight for _, weight in ways]
+        uniform = _mean(uniforms, weights)
+        adaptive = max(adaptives) if chosen else _mean(adaptives, weights)
+    return uniform, adaptive, longest
+
+
+def _mean(worths: list[Fraction], weights: list[int]) -> Fraction:
+    return sum(
+        worth * weight for worth, weight in zip(worths, weights)
+    ) / sum(weights)
+
+
+def _serial_values(scenario: scheduler.Scenario) -> set[Fraction]:
+    return {
+        solve.serial(scenario, order)
+        for order in itertools.permutations(scenario.agents)}
+
+
+def test_count_of_the_tests_gives_the_values_of_two_naive_editors():
+    # No draw: the first to read is X. With 1/2 X writes before the other
+    # reads and nothing is lost, and with 1/2 both have read the empty
+    # document and the second write loses a line. A scheduler that lets
+    # both read first loses one every time. A run is 4 calls.
+    assert _counted(lost_update.naive()) == (Fraction(1, 2), 1, 4)
+
+
+@pytest.mark.parametrize(
+    "weights,uniform,adaptive,round_robin",
+    [
+        (_EVEN, Fraction(1, 4), Fraction(3, 4), Fraction(1, 2)),
+        (_MOSTLY, Fraction(1, 20), Fraction(19, 100), Fraction(1, 10)),
+        (_SELDOM, Fraction(3, 8), Fraction(15, 16), Fraction(3, 4)),
+    ],
+    ids=_WEIGHT_IDS)
+def test_two_editors_that_choose_their_write_lose_a_line_as_worked_out(
+    weights, uniform, adaptive, round_robin
+):
+    scenario = lost_update.choosing(2, *weights)
+    # An editor draws its write right after each read: the compare-and-
+    # set with a chance of p, the naive write with q = 1 - p. A line is
+    # lost only when both have read the empty document and the second of
+    # them to write does so with the naive write: a second
+    # compare-and-set is refused, and that editor then reads the line of
+    # the first.
+    # * Uniform. X reads first, and its write waits beside the other's
+    #   read. With 1/2 the write comes first, and the other reads X's
+    #   line. With 1/2 both have read the empty document, and the second
+    #   to write drew the naive write with q. So q / 2.
+    # * Adaptive. The scheduler lets both read. It has seen both draws
+    #   then, and unless both are the compare-and-set it lets a naive
+    #   one write last. So 1 - p * p.
+    # * Clairvoyant. The same two draws decide, each at the place where
+    #   an editor has read the empty document, so the scheduler that
+    #   knows the table does no better: 1 - p * p.
+    # * Round robin. Both read, editor-1 writes, and editor-2 writes
+    #   second: q.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == adaptive
+    assert solve.clairvoyant(scenario) == adaptive
+    assert solve.round_robin(scenario) == round_robin
+    # One after another, each editor reads what the one before it wrote.
+    assert _serial_values(scenario) == {0}
+    # Both read and draw, one writes, the other is refused, reads, draws
+    # and writes: 6 calls and 3 draws.
+    assert _counted(scenario) == (uniform, adaptive, 9)
+
+
+@pytest.mark.parametrize(
+    "build", [lost_update.overwriting, lost_update.guessing],
+    ids=["overwriting", "guessing"])
+@pytest.mark.parametrize(
+    "weights,uniform,adaptive,clairvoyant",
+    [
+        (_EVEN, Fraction(1, 4), Fraction(1, 2), Fraction(3, 4)),
+        (_MOSTLY, Fraction(1, 20), Fraction(1, 10), Fraction(19, 100)),
+        (_SELDOM, Fraction(3, 8), Fraction(3, 4), Fraction(15, 16)),
+    ],
+    ids=_WEIGHT_IDS)
+def test_two_editors_that_draw_after_a_refusal_lose_a_line_as_worked_out(
+    build, weights, uniform, adaptive, clairvoyant
+):
+    scenario = build(2, *weights)
+    # These editors write with the compare-and-set and draw only after a
+    # refusal: with a chance of p they read again, and with q = 1 - p
+    # they store what they read before, by the naive write or by asking
+    # at the next version, which is the document's after one write. Both
+    # lose the line of the editor that wrote first.
+    # * Uniform. X reads first. With 1/2 it writes before the other
+    #   reads, and nobody is refused. With 1/2 both have read the empty
+    #   document, the second to write is refused and draws: q / 2.
+    # * Adaptive. One editor is refused at most, and it draws after the
+    #   scheduler has let the other write. So q, where the editors that
+    #   choose their write have 1 - p * p: there the draws came first.
+    # * Clairvoyant. Each editor has one place where it draws, after its
+    #   first write was refused. The scheduler that knows the table has
+    #   the editor refused whose draw there is the wrong one: 1 - p * p.
+    # * Round robin. Both read, editor-1 writes, editor-2 is refused: q.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == adaptive
+    assert solve.clairvoyant(scenario) == clairvoyant
+    assert solve.round_robin(scenario) == adaptive
+    assert _serial_values(scenario) == {0}
+    # Both read, one writes, the other is refused, draws, reads and
+    # writes: 6 calls and a draw.
+    assert _counted(scenario) == (uniform, adaptive, 7)
+
+
+@pytest.mark.parametrize(
+    "build", [
+        lost_update.choosing, lost_update.overwriting, lost_update.guessing],
+    ids=["choosing", "overwriting", "guessing"])
+@pytest.mark.parametrize("weights", _WEIGHTS, ids=_WEIGHT_IDS)
+def test_values_of_two_editors_are_the_same_with_no_run_looked_up(
+    build, weights
+):
+    scenario = build(2, *weights)
+    for value in (solve.uniform, solve.clairvoyant):
+        assert value(scenario, lookup=False) == value(scenario)
+    assert solve.adaptive(scenario, lookup=False) == solve.adaptive(scenario)
+
+
+@pytest.mark.parametrize(
+    "build,weights,uniform,adaptive,longest",
+    [
+        (lost_update.choosing, _EVEN,
+         Fraction(151, 288), Fraction(31, 32), 18),
+        (lost_update.choosing, _MOSTLY,
+         Fraction(1501, 12000), Fraction(40951, 100000), 18),
+        (lost_update.overwriting, _EVEN,
+         Fraction(151, 288), Fraction(7, 8), 15),
+        (lost_update.overwriting, _MOSTLY,
+         Fraction(1501, 12000), Fraction(271, 1000), 15),
+        (lost_update.guessing, _EVEN,
+         Fraction(65, 144), Fraction(7, 8), 15),
+        (lost_update.guessing, _MOSTLY,
+         Fraction(563, 6000), Fraction(271, 1000), 15),
+    ])
+def test_values_of_three_editors_are_those_of_the_tests_own_count(
+    build, weights, uniform, adaptive, longest
+):
+    scenario = build(3, *weights)
+    # The uniform value of three has no short derivation, so it is held
+    # against the count of every run. The adaptive values have a shape:
+    # the scheduler lets all three read first and gets as many draws as
+    # it can before a wrong one. Editors that draw after a refusal give
+    # it 3: two are refused after the first write, and one once more
+    # after the second. Editors that draw after each read give it 5:
+    # three after the first reads, and two after the first write, where
+    # the two that were refused read again. 7/8 and 271/1000 are
+    # 1 - p ** 3, and 31/32 and 40951/100000 are 1 - p ** 5.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == adaptive
+    assert _counted(scenario) == (uniform, adaptive, longest)
+    assert _serial_values(scenario) == {0}
+
+
+@pytest.mark.parametrize(
+    "build,longest",
+    [(lost_update.choosing, 9), (lost_update.overwriting, 7),
+     (lost_update.guessing, 7)],
+    ids=["choosing", "overwriting", "guessing"])
+def test_solver_follows_two_editors_to_the_end_of_their_longest_run(
+    build, longest
+):
+    scenario = build()
+    # With no run looked up every run is made, so the limit that is one
+    # short of the longest run refuses.
+    solve.uniform(scenario, limit=longest, lookup=False)
+    with pytest.raises(solve.TooLongError):
+        solve.uniform(scenario, limit=longest - 1, lookup=False)
+
+
+def test_seeded_search_finds_a_lost_line_about_as_often_as_the_value_says():
+    # A run of two editors that choose makes 6 calls at most, as a run
+    # of the control does: the naive write goes through at once.
+    scenario = _limited(lost_update.choosing(), 6)
+    failed = [
+        seed for seed in range(400)
+        if explore.explore(scenario, [seed]) is not None]
+    # The uniform value is 1/4, so 100 of 400 seeds are expected, give or
+    # take 9.
+    assert len(failed) == 104
+    assert failed[:3] == [4, 6, 7]
+    control = _limited(lost_update.cas(), 6)
+    assert explore.explore(control, range(400)) is None
+
+
+def test_failure_of_two_editors_that_choose_is_the_file_written_by_hand():
+    # The file holds the name of the scenario, each draw where it was
+    # made, what it was drawn from and what came out. A change to an
+    # outcome, to a weight or to their order makes a file saved before it
+    # replay to another trace, and a file of another name is refused.
+    scenario = lost_update.choosing()
+    failure = explore.explore(_limited(scenario, 6), range(400))
+    assert failure.seed == 4
+    run = failure.result
+    assert run.schedule == (_E1, _E2, _E1, _E2)
+    text = "".join(f"{line}\n" for line in _CHOSEN_LINES)
+    assert tracefile.dumps(scenario, run) == text
+    assert tracefile.replay(scenario, tracefile.loads(text)) == run
+    assert explore.replay(scenario, run.steps, run.draws) == run
+
+
+@pytest.mark.parametrize(
+    "build,name,way,last_call",
+    [
+        (lost_update.overwriting, "lost-update-overwriting", "write",
+         scheduler.Step(_E2, "write", {"lines": (_E2,)}, None)),
+        (lost_update.guessing, "lost-update-guessing", "next",
+         scheduler.Step(
+             _E2, "write_if", {"version": 1, "lines": (_E2,)}, True)),
+    ],
+    ids=["overwriting", "guessing"])
+def test_best_scheduler_has_one_editor_refused_and_then_draw(
+    build, name, way, last_call
+):
+    scenario = build()
+    assert scenario.name == name
+    run = solve.adaptive(scenario).failure
+    # Both read, editor-1 writes, editor-2 is refused, draws the wrong
+    # way and stores its own line alone.
+    assert run.schedule == (_E1, _E2, _E1, _E2, _E2)
+    (draw,) = run.draws
+    assert (draw.agent, draw.value, draw.step) == (_E2, way, 4)
+    assert draw.request == (("read", 1), (way, 1))
+    assert run.steps[3].result is False
+    assert run.steps[4] == last_call
+    assert run.violation.invariant == "no-line-lost"
+    assert run.violation.step == 5
+    text = tracefile.dumps(scenario, run)
+    assert tracefile.replay(scenario, tracefile.loads(text)) == run
+
+
+class _RaisesOnce(lost_update.Document):
+    """A document whose first compare-and-set raises and stores nothing."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.raised = False
+
+    def write_if(self, version: int, lines: Any) -> bool:
+        if not self.raised:
+            self.raised = True
+            raise RuntimeError("try again")
+        return super().write_if(version, lines)
+
+
+class _Told:
+    """A sampler of the tests' own: the draws it was told, in order."""
+
+    def __init__(self, *draws: Any) -> None:
+        self._draws = list(draws)
+
+    def sample(self, agent: str, request: Any, moment: scheduler.Moment) -> Any:
+        return self._draws.pop(0)
+
+
+@pytest.mark.parametrize(
+    "build,told",
+    [
+        (lost_update.choosing, ("write_if", "write_if")),
+        (lost_update.overwriting, ()),
+        (lost_update.guessing, ()),
+    ],
+    ids=["choosing", "overwriting", "guessing"])
+def test_error_of_the_compare_and_set_is_no_write_and_no_refusal(
+    build, told
+):
+    scenario = _limited(
+        dataclasses.replace(build(editors=1), make_world=_RaisesOnce), 4)
+    run = scheduler.run(
+        scenario, scheduler.ReplayPolicy((_E1,) * 4), _Told(*told))
+    # Only True is a write that went through, and a tool that raised
+    # gives its editor a value that is true as well: the editor reads
+    # again, as the control does. Only False is a refusal: an editor that
+    # draws after a refusal draws nothing here, and the sampler has no
+    # draw to give it.
+    assert [step.tool for step in run.steps] == [
+        "read", "write_if", "read", "write_if"]
+    assert isinstance(run.steps[1].result, scheduler.Raised)
+    assert run.steps[3].result is True
+    assert [draw.value for draw in run.draws] == list(told)
+    assert run.violation is None
+
+
+def _erring_beside_another(
+    scenario: scheduler.Scenario, *told: str
+) -> scheduler.RunResult:
+    """Runs two editors where the first write of editor-1 raises.
+
+    editor-2 reads and writes between that error and the next read of
+    editor-1, which then asks once more.
+    """
+    return scheduler.run(
+        _limited(dataclasses.replace(scenario, make_world=_RaisesOnce), 6),
+        scheduler.ReplayPolicy((_E1, _E1, _E2, _E2, _E1, _E1)),
+        _Told(*told))
+
+
+@pytest.mark.parametrize(
+    "build,told",
+    [
+        (lost_update.choosing, ("write_if",) * 3),
+        (lost_update.overwriting, ()),
+        (lost_update.guessing, ()),
+    ],
+    ids=["choosing", "overwriting", "guessing"])
+def test_editor_goes_on_after_an_error_with_what_it_reads_again(build, told):
+    run = _erring_beside_another(build(), *told)
+    # With one editor alone the second read gives what the first gave.
+    # Here the document has moved on in between, and the editor asks at
+    # the version it now read, with the lines it now read and its own:
+    # nothing that it read before the error is used. An editor that draws
+    # after a refusal draws nothing, and the one that chooses draws after
+    # each of the three reads.
+    assert isinstance(run.steps[1].result, scheduler.Raised)
+    assert run.steps[4].result == (1, (_E2,))
+    assert run.steps[5] == scheduler.Step(
+        _E1, "write_if", {"version": 1, "lines": (_E2, _E1)}, True)
+    assert [draw.agent for draw in run.draws] == [_E1, _E2, _E1][:len(told)]
+    assert run.violation is None
+
+
+def _answers_once(answer: Any) -> type[lost_update.Document]:
+    """Gives a document whose first compare-and-set gives this answer.
+
+    That call stores nothing.
+    """
+
+    class AnswersOnce(lost_update.Document):
+        def __init__(self) -> None:
+            super().__init__()
+            self.answered = False
+
+        def write_if(self, version: int, lines: Any) -> Any:
+            if not self.answered:
+                self.answered = True
+                return answer
+            return super().write_if(version, lines)
+
+    return AnswersOnce
+
+
+@pytest.mark.parametrize("answer", [None, 0], ids=repr)
+@pytest.mark.parametrize(
+    "build", [lost_update.overwriting, lost_update.guessing],
+    ids=["overwriting", "guessing"])
+def test_answer_that_is_not_false_is_no_refusal(build, answer):
+    scenario = _limited(
+        dataclasses.replace(
+            build(editors=1), make_world=_answers_once(answer)), 4)
+    # No tool of the package answers a compare-and-set with anything but
+    # True or False. Only False is a refusal, and neither None nor 0 is
+    # False: the editor reads again and draws nothing, as after an error.
+    run = scheduler.run(scenario, scheduler.ReplayPolicy((_E1,) * 4), _Told())
+    assert [step.tool for step in run.steps] == [
+        "read", "write_if", "read", "write_if"]
+    assert run.steps[1].result is answer
+    assert run.steps[3].result is True
+    assert run.draws == ()
+
+
+def test_editor_that_overwrites_stores_the_lines_it_read_last():
+    third = "editor-3"
+    scenario = _limited(lost_update.overwriting(3), 12)
+    # All three read the empty document and editor-1 writes. The other
+    # two are refused and read editor-1's line. editor-2 writes, and
+    # editor-3 is refused once more and now stores what it read last,
+    # with its own line: editor-2's line is gone.
+    run = scheduler.run(
+        scenario,
+        scheduler.ReplayPolicy((
+            _E1, _E2, third, _E1, _E2, _E2, third, third, _E2, third,
+            third)),
+        _Told("read", "read", "write"))
+    assert [draw.agent for draw in run.draws] == [_E2, third, third]
+    assert run.steps[-1] == scheduler.Step(
+        third, "write", {"lines": (_E1, third)}, None)
+    assert run.violation == scheduler.Violation(
+        "no-line-lost",
+        "the document held editor-2 and now holds only editor-1, editor-3",
+        11)
+
+
+@pytest.mark.parametrize(
+    "make,build",
+    [
+        (lost_update.choosing_editor, lost_update.choosing),
+        (lost_update.overwriting_editor, lost_update.overwriting),
+        (lost_update.guessing_editor, lost_update.guessing),
+    ],
+    ids=["choosing", "overwriting", "guessing"])
+def test_builder_of_editors_hands_on_the_weights_as_they_are_given(
+    make, build
+):
+    given = build(2, *_SELDOM)
+    made = dataclasses.replace(
+        given, agents=dict.fromkeys(given.agents, make(*_SELDOM)))
+    # The right way first: 1 chance in 4, so q / 2 with q = 3/4.
+    assert solve.uniform(made) == solve.uniform(given) == Fraction(3, 8)
+    # With no weights given each way has the weight 1.
+    assert solve.uniform(build()) == Fraction(1, 4)
+
+
+def test_weight_that_is_no_positive_integer_ends_a_run_at_its_first_draw():
+    # The scheduler reads a written distribution where it is drawn from,
+    # and the builders do not read it before.
+    with pytest.raises(scheduler.UnsupportedValueError):
+        solve.uniform(lost_update.choosing(2, 1, 0))
+    # An editor that draws after a refusal makes no draw in a serial
+    # order, and such a run is made.
+    scenario = lost_update.overwriting(2, 1, 0)
+    assert _serial_values(scenario) == {0}
+    with pytest.raises(scheduler.UnsupportedValueError):
+        solve.uniform(scenario)
