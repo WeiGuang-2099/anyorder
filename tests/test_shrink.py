@@ -1,4 +1,7 @@
-"""Checks shrinking against every failing schedule of the oversell."""
+"""Checks shrinking against every failing schedule of the oversell.
+
+Runs that made draws come last, on small worlds of the tests' own.
+"""
 
 import collections
 import dataclasses
@@ -6,7 +9,9 @@ import itertools
 
 import pytest
 
+from anyorder import configuration
 from anyorder import explore
+from anyorder import oracle
 from anyorder import scheduler
 from anyorder import shrink
 from anyorder.scenarios import oversell
@@ -128,6 +133,22 @@ def _checked_at_the_end(scenario: scheduler.Scenario) -> scheduler.Scenario:
 def _failing(scenario: scheduler.Scenario) -> list[scheduler.RunResult]:
     return [
         run for run in explore.exhaust(scenario) if run.violation is not None]
+
+
+def _counting(
+    scenario: scheduler.Scenario
+) -> tuple[scheduler.Scenario, list[None]]:
+    """The same scenario, and a list that grows with each world it makes.
+
+    A run makes one world, so the list counts the runs.
+    """
+    made: list[None] = []
+
+    def make_world() -> object:
+        made.append(None)
+        return scenario.make_world()
+
+    return dataclasses.replace(scenario, make_world=make_world), made
 
 
 @pytest.mark.parametrize("schedule,switches", [
@@ -416,6 +437,18 @@ def test_agents_are_put_off_first_in_name_order_and_replays_not_counted():
         explore.replay(scenario, ("b", "b", "a")), 2)
 
 
+def test_shrink_makes_one_run_for_each_candidate_and_for_each_run_it_keeps():
+    scenario, made = _counting(_roll_call(scheduler.Invariant(
+        "never", lambda roll: "never holds", every_step=False), "abb"))
+    failure = explore.replay(scenario, ("b", "a", "b"))
+    made.clear()
+    # The search of the test above: 2 candidates, and the first is kept.
+    # The given run is replayed once and the run that is kept once. The
+    # candidate that is not kept is not replayed: 1 + 2 + 1 runs.
+    assert shrink.shrink(scenario, failure).candidates == 2
+    assert len(made) == 4
+
+
 @pytest.mark.parametrize("schedule", sorted(_SMALLEST))
 def test_smallest_failure_is_returned_as_it_is(schedule):
     scenario = oversell.naive()
@@ -431,6 +464,16 @@ def test_shrink_refuses_a_run_that_passed():
     passing = explore.replay(scenario, ("buyer-1", "buyer-2"))
     with pytest.raises(ValueError, match="broke no invariant"):
         shrink.shrink(scenario, passing)
+
+
+def test_shrink_of_a_run_that_passed_runs_nothing():
+    scenario, made = _counting(oversell.atomic())
+    passing = explore.replay(scenario, ("buyer-1", "buyer-2"))
+    made.clear()
+    with pytest.raises(ValueError, match="broke no invariant"):
+        shrink.shrink(scenario, passing)
+    # The run is refused before it is replayed.
+    assert not made
 
 
 def test_shrink_refuses_a_failure_that_does_not_replay():
@@ -491,43 +534,6 @@ def test_shrink_refuses_a_smaller_run_that_does_not_replay():
         shrink.shrink(scenario, failure)
 
 
-def test_run_that_drew_is_not_shrunk():
-    built = []
-
-    class Roll(_Roll):
-        def __init__(self) -> None:
-            super().__init__()
-            built.append(self)
-
-    async def caller(ctx: scheduler.AgentContext) -> None:
-        await ctx.draw((("go", 1),))
-        await ctx.call("call_out", name=ctx.name)
-
-    scenario = scheduler.Scenario(
-        name="drawn-roll",
-        make_world=Roll,
-        agents={"a": caller, "b": caller},
-        invariants=(
-            scheduler.Invariant(
-                "silence", lambda roll: "somebody called", every_step=False),
-        ),
-    )
-    failure = scheduler.run(
-        scenario, scheduler.RandomPolicy(0), scheduler.SeededSampler(0))
-    assert failure.violation is not None and len(failure.draws) == 2
-    built.clear()
-    # Its draws would have to be held fixed while its schedule changes,
-    # and nothing says yet which draw an agent is given once it has read
-    # something else.
-    with pytest.raises(
-            ValueError,
-            match="^the run made draws, and a run that drew is not shrunk "
-                  "yet$"):
-        shrink.shrink(scenario, failure)
-    # Refused before anything was run.
-    assert not built
-
-
 def test_shrinking_holds_a_run_against_its_steps_as_it_replays_it():
     tickets = itertools.count()
 
@@ -550,3 +556,449 @@ def test_shrinking_holds_a_run_against_its_steps_as_it_replays_it():
     assert str(caught.value) == (
         "step 1 is call_out(name='ticket 0'), but agent 'a' waits to call "
         "call_out(name='ticket 1')")
+
+
+class _Slate:
+    """A world that keeps one number, which is read, raised and put."""
+
+    def __init__(self) -> None:
+        self.value = 0
+
+    def read(self) -> int:
+        return self.value
+
+    def inc(self) -> None:
+        self.value += 1
+
+    def put(self, value: int) -> None:
+        self.value = value
+
+
+class _EachItsOwn:
+    """A sampler of the tests' own: each agent is given one value."""
+
+    def __init__(self, **values: str) -> None:
+        self._values = values
+
+    def sample(
+        self, agent: str, request: object, moment: scheduler.Moment
+    ) -> str:
+        return self._values[agent]
+
+
+_INC_OR_PUT = (("inc", 1), ("put", 1))
+
+
+async def _adds_one(ctx: scheduler.AgentContext) -> None:
+    """Reads the number, draws how it adds one, and adds it."""
+    seen = await ctx.call("read")
+    if await ctx.draw(_INC_OR_PUT) == "put":
+        await ctx.call("put", value=seen + 1)
+    else:
+        await ctx.call("inc")
+
+
+async def _incs(ctx: scheduler.AgentContext) -> None:
+    await ctx.call("inc")
+
+
+def _slate(
+    invariant: scheduler.Invariant, **agents: scheduler.Agent
+) -> scheduler.Scenario:
+    return scheduler.Scenario(
+        name="slate", make_world=_Slate, agents=agents,
+        invariants=(invariant,))
+
+
+def _ends_at(total: int) -> scheduler.Invariant:
+    def check(slate: _Slate) -> str | None:
+        if slate.value == total:
+            return None
+        return f"the slate ends at {slate.value}, not {total}"
+
+    return scheduler.Invariant("total", check, every_step=False)
+
+
+def test_run_that_drew_is_shrunk_with_each_draw_at_the_place_it_was_made():
+    scenario = _slate(_ends_at(2), a=_adds_one, b=_adds_one)
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("a", "b", "a", "b")),
+        _EachItsOwn(a="inc", b="put"))
+    # Both read 0, a raises the number to 1, and b puts the 1 it worked
+    # out before. The check is asked at the end, so all 4 steps count:
+    # 3 switches.
+    assert failure.violation.message == "the slate ends at 1, not 2"
+    assert shrink.size(failure) == (3, 2)
+    assert [(draw.agent, draw.value) for draw in failure.draws] == [
+        ("a", "inc"), ("b", "put")]
+    shrunk = shrink.shrink(scenario, failure)
+    # A draw is held at its place: its agent, what the agent had seen and
+    # done, and what it asked to draw from. Here that is each agent after
+    # it read 0.
+    # * a put off, b b a a: a reads 1, where the run made no draw.
+    # * b put off, a a b b: b reads 1, the same.
+    # * a's blocks joined, b a a b: both read 0 and are given their own
+    #   draws, though b now draws first. 2 switches, and it is kept.
+    # From there both agents put off give the two orders above once more,
+    # and joining b's blocks gives nothing new.
+    assert shrunk.result.schedule == ("b", "a", "a", "b")
+    assert [(draw.agent, draw.value) for draw in shrunk.result.draws] == [
+        ("b", "put"), ("a", "inc")]
+    assert shrink.size(shrunk.result) == (2, 2)
+    assert (shrunk.candidates, shrunk.dropped) == (5, 4)
+    assert explore.replay(
+        scenario, shrunk.result.steps, shrunk.result.draws) == shrunk.result
+
+
+def test_run_whose_draws_allow_nothing_smaller_is_kept():
+    async def sets(ctx: scheduler.AgentContext) -> None:
+        seen = await ctx.call("read")
+        if await ctx.draw(((True, 1), (False, 1))):
+            await ctx.call("put", value=seen + 10)
+
+    scenario = _slate(_ends_at(11), a=sets, b=_incs)
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("a", "b", "a")),
+        _EachItsOwn(a=True))
+    # a reads 0 and is to put 10, b raises the number, a puts 10.
+    assert failure.violation.message == "the slate ends at 10, not 11"
+    # * a put off, b a a: a reads 1, where the run made no draw. The
+    #   candidate is dropped, and no draw is made for it.
+    # * b put off, a a b: a reads 0 and puts 10, b makes it 11.
+    assert shrink.shrink(scenario, failure) == shrink.Shrunk(failure, 2, 1)
+
+
+def test_candidate_is_dropped_at_a_draw_though_the_run_made_none():
+    async def draws_at_nought(ctx: scheduler.AgentContext) -> None:
+        if await ctx.call("read") == 0:
+            await ctx.draw(_INC_OR_PUT)
+
+    always = scheduler.Invariant(
+        "never", lambda slate: "the run ended", every_step=False)
+    scenario = _slate(always, a=_incs, b=draws_at_nought)
+    failure = explore.replay(scenario, ("a", "b"))
+    assert not failure.draws
+    # b put off is the run itself. With a put off, b reads 0 and asks for
+    # a draw, and the run holds none.
+    assert shrink.shrink(scenario, failure) == shrink.Shrunk(failure, 1, 1)
+
+
+def test_candidate_that_failed_smaller_is_dropped_at_a_later_draw():
+    async def draws_what_it_read(ctx: scheduler.AgentContext) -> None:
+        await ctx.call("read")
+        await ctx.draw(_INC_OR_PUT)
+
+    def stays_at_nought(slate: _Slate) -> str | None:
+        return "the slate was raised" if slate.value else None
+
+    scenario = _slate(
+        scheduler.Invariant("nought", stays_at_nought, every_step=True),
+        a=_incs, b=draws_what_it_read)
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("b", "a")), _EachItsOwn(b="inc"))
+    assert shrink.size(failure) == (1, 2)
+    # With b put off, a alone breaks the invariant at the first step,
+    # which is smaller. But a run is made to its end, and b then reads 1
+    # and asks for a draw that the run does not hold: the candidate is
+    # dropped, and the smaller failure with it. No draw is made to fill a
+    # place, also not one that comes after the violation.
+    assert shrink.shrink(scenario, failure) == shrink.Shrunk(failure, 1, 1)
+
+
+def test_error_under_a_candidate_ends_the_search_and_is_no_drop():
+    async def trips(ctx: scheduler.AgentContext) -> None:
+        if await ctx.call("read"):
+            await ctx.call("erase")
+        await ctx.draw(_INC_OR_PUT)
+
+    always = scheduler.Invariant(
+        "never", lambda slate: "the run ended", every_step=False)
+    scenario = _slate(always, a=_incs, b=trips)
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("b", "a")), _EachItsOwn(b="inc"))
+    assert len(failure.draws) == 1
+    # With b put off, b reads 1 and calls a tool the slate lacks. Only a
+    # place with no draw drops a candidate: whatever else ends one ends
+    # the search, as it ends a search of schedules.
+    with pytest.raises(scheduler.UnknownToolError, match="has no tool 'erase'"):
+        shrink.shrink(scenario, failure)
+
+
+def test_value_that_no_call_carries_under_a_candidate_ends_the_search():
+    async def puts_a_set_at_nought(ctx: scheduler.AgentContext) -> None:
+        if await ctx.call("read") == 0:
+            await ctx.call("put", value={1})
+
+    always = scheduler.Invariant(
+        "never", lambda slate: "the run ended", every_step=False)
+    scenario = _slate(always, a=_incs, b=puts_a_set_at_nought)
+    failure = explore.replay(scenario, ("a", "b"))
+    # With a put off, b reads 0 and hands over a set, which no call
+    # carries. That ends the candidate before the slate is asked, and
+    # the search with it.
+    with pytest.raises(scheduler.UnsupportedValueError, match="of type set"):
+        shrink.shrink(scenario, failure)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [KeyError, IndexError, TypeError, scheduler.MissingSnapshotError],
+    ids=lambda error: error.__name__)
+def test_error_of_a_check_under_a_candidate_ends_the_search(error):
+    async def adds_one(ctx: scheduler.AgentContext) -> None:
+        seen = await ctx.call("read")
+        await ctx.call("put", value=seen + 1)
+
+    def loses_one(slate: _Slate) -> str:
+        if slate.value == 2:
+            raise error("the check knows no slate at 2")
+        return "one was lost"
+
+    scenario = _slate(
+        scheduler.Invariant("lost", loses_one, every_step=False),
+        a=adds_one, b=adds_one)
+    failure = explore.replay(scenario, ("a", "b", "a", "b"))
+    assert failure.violation.message == "one was lost"
+    # Both read 0 and put 1. With a put off, b b a a, the slate ends at 2
+    # and the check raises. Only a place with no draw drops a candidate,
+    # so that ends the search, whatever kind the error is of.
+    with pytest.raises(error, match="the check knows no slate at 2"):
+        shrink.shrink(scenario, failure)
+
+
+@pytest.mark.parametrize("low", [False, None, 0, ""], ids=repr)
+def test_draw_that_is_not_true_is_held_like_any_other(low):
+    request = ((True, 1), (low, 1))
+
+    async def adds_one(ctx: scheduler.AgentContext) -> None:
+        seen = await ctx.call("read")
+        if await ctx.draw(request) is True:
+            await ctx.call("inc")
+        else:
+            await ctx.call("put", value=seen + 1)
+
+    scenario = _slate(_ends_at(2), a=adds_one, b=adds_one)
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("a", "b", "a", "b")),
+        _EachItsOwn(a=True, b=low))
+    shrunk = shrink.shrink(scenario, failure)
+    # The run of two agents that each read 0 and draw how they add one,
+    # as above, with b's draw a value that is not true. It is given back
+    # where it was made, as the value it was.
+    assert shrunk.result.schedule == ("b", "a", "a", "b")
+    assert [
+        (draw.agent, type(draw.value), draw.value)
+        for draw in shrunk.result.draws
+    ] == [("b", type(low), low), ("a", bool, True)]
+    assert (shrunk.candidates, shrunk.dropped) == (5, 4)
+
+
+def test_what_an_agent_asks_to_draw_from_is_part_of_its_place():
+    made = []
+
+    class Counted(_Slate):
+        def inc(self) -> None:
+            made.append(None)
+
+        def nod(self) -> None:
+            return None
+
+    def make_world() -> Counted:
+        made.clear()
+        return Counted()
+
+    async def asks_by_the_count(ctx: scheduler.AgentContext) -> None:
+        await ctx.call("nod")
+        # By something no call of its own showed it.
+        await ctx.draw((("stay", 1), (f"after {len(made)}", 1)))
+
+    scenario = scheduler.Scenario(
+        name="counted", make_world=make_world,
+        agents={"a": _incs, "b": asks_by_the_count},
+        invariants=(
+            scheduler.Invariant(
+                "never", lambda slate: "the run ended", every_step=False),
+        ))
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("a", "b")),
+        _EachItsOwn(b="after 1"))
+    # With a put off, b has seen and done the same and asks to draw from
+    # something else, which does not hold what the run drew. That is
+    # another place, with no draw.
+    assert shrink.shrink(scenario, failure) == shrink.Shrunk(failure, 1, 1)
+
+
+def test_draw_that_the_run_made_after_its_violation_is_held_as_well():
+    async def draws_what_it_read(ctx: scheduler.AgentContext) -> None:
+        await ctx.call("read")
+        await ctx.draw(_INC_OR_PUT)
+
+    async def reads(ctx: scheduler.AgentContext) -> None:
+        await ctx.call("read")
+
+    def stays_at_nought(slate: _Slate) -> str | None:
+        return "the slate was raised" if slate.value else None
+
+    scenario = _slate(
+        scheduler.Invariant("nought", stays_at_nought, every_step=True),
+        a=_incs, b=draws_what_it_read, c=reads)
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("c", "a", "b")),
+        _EachItsOwn(b="inc"))
+    # a breaks the invariant at the second step, and b reads 1 and draws
+    # after that.
+    assert shrink.size(failure) == (1, 2)
+    assert failure.draws[0].step == 3
+    shrunk = shrink.shrink(scenario, failure)
+    # * a put off, c b a: b reads 0, where the run made no draw. Dropped.
+    # * c put off, a b c: a alone breaks the invariant, and b reads 1 and
+    #   is given the draw the run made there. Kept.
+    # From a b c: a put off is dropped as before, and b put off, a c b,
+    # is no smaller.
+    assert shrunk.result.schedule == ("a", "b", "c")
+    assert shrink.size(shrunk.result) == (0, 1)
+    assert (shrunk.candidates, shrunk.dropped) == (4, 2)
+
+
+def test_run_by_hand_is_shrunk_as_the_run_it_replays_to():
+    scenario = _slate(_ends_at(2), a=_adds_one, b=_adds_one)
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("a", "b", "a", "b")),
+        _EachItsOwn(a="inc", b="put"))
+    first, *rest = failure.steps
+    assert first.result == 0
+    # A run put together by hand can hold False where the scenario gives
+    # 0: the two are equal, so it replays. A place tells them apart, so
+    # the draws are held as the replay made them.
+    by_hand = dataclasses.replace(
+        failure, steps=(dataclasses.replace(first, result=False), *rest))
+    assert by_hand == failure
+    shrunk = shrink.shrink(scenario, by_hand)
+    assert shrunk == shrink.shrink(scenario, failure)
+    assert (shrunk.candidates, shrunk.dropped) == (5, 4)
+    assert type(shrunk.result.steps[1].result) is int
+    # Where no move makes a run smaller, the result is that run as it
+    # replayed and not as it was given.
+    kept, *others = shrunk.result.steps
+    again = shrink.shrink(scenario, dataclasses.replace(
+        shrunk.result,
+        steps=(dataclasses.replace(kept, result=False), *others)))
+    assert again.result == shrunk.result
+    assert type(again.result.steps[0].result) is int
+
+
+def test_run_by_hand_whose_draws_are_written_otherwise_is_shrunk_alike():
+    scenario = _slate(_ends_at(2), a=_adds_one, b=_adds_one)
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("a", "b", "a", "b")),
+        _EachItsOwn(a="inc", b="put"))
+    # A draw put together by hand can hold True where its agent asks
+    # with the weight 1: the two requests are equal, so the run replays.
+    # What an agent asks to draw from is part of a place, so the draws
+    # are held as the replay made them, as the steps are.
+    by_hand = dataclasses.replace(failure, draws=tuple(
+        dataclasses.replace(draw, request=(("inc", True), ("put", True)))
+        for draw in failure.draws))
+    assert by_hand == failure
+    shrunk = shrink.shrink(scenario, by_hand)
+    assert shrunk == shrink.shrink(scenario, failure)
+    assert (shrunk.candidates, shrunk.dropped) == (5, 4)
+    for draw in shrunk.result.draws:
+        assert [type(weight) for _, weight in draw.request] == [int, int]
+
+
+def test_run_by_hand_is_measured_as_the_run_it_replays_to():
+    scenario = _slate(_ends_at(2), a=_adds_one, b=_adds_one)
+    failure = scheduler.run(
+        scenario, scheduler.ReplayPolicy(("a", "b", "a", "b")),
+        _EachItsOwn(a="inc", b="put"))
+    assert failure.violation.step == 4
+    # A violation put together by hand can be at step 4.0, which is equal
+    # to 4 and cuts no schedule. A candidate that fails is held against
+    # the size of the run as it replayed.
+    by_hand = dataclasses.replace(
+        failure, violation=dataclasses.replace(failure.violation, step=4.0))
+    assert by_hand == failure
+    assert shrink.shrink(scenario, by_hand) == shrink.shrink(
+        scenario, failure)
+
+
+def test_run_by_hand_that_drew_nothing_comes_back_as_it_replayed():
+    scenario = oversell.naive()
+    failure = explore.replay(scenario, sorted(_SMALLEST)[0])
+    first, *rest = failure.steps
+    assert first.result == 1
+    # No move makes this run smaller and it made no draws. What comes
+    # back is its replay all the same, with the 1 that the buyer read.
+    by_hand = dataclasses.replace(
+        failure, steps=(dataclasses.replace(first, result=True), *rest))
+    assert by_hand == failure
+    shrunk = shrink.shrink(scenario, by_hand)
+    assert shrunk == shrink.Shrunk(failure, 2)
+    assert type(shrunk.result.steps[0].result) is int
+
+
+def test_candidate_of_a_judged_scenario_ends_the_search_at_a_draw():
+    async def looks_again_from_nought(ctx: scheduler.AgentContext) -> None:
+        seen = await ctx.call("read")
+        if seen == 0 and await ctx.call("read") != seen:
+            await ctx.draw(_INC_OR_PUT)
+
+    plain = scheduler.Scenario(
+        name="slate", make_world=_Slate,
+        agents={"a": _incs, "b": looks_again_from_nought},
+        invariants=(
+            scheduler.Invariant(
+                "never", lambda slate: "the run ended", every_step=False),
+        ),
+        snapshot=lambda slate: slate.value)
+    # a raises the number and b reads 1 and stops. With a put off, b
+    # reads 0, a raises the number, and b reads 1 and asks for a draw:
+    # the candidate is dropped.
+    failure = explore.replay(plain, ("a", "b"))
+    assert shrink.shrink(plain, failure) == shrink.Shrunk(failure, 1, 1)
+    # One after another b never draws, so the oracle takes the scenario.
+    # A run of the scenario it gives ends where an agent asks for a draw,
+    # before any sampler is asked, and that ends the search.
+    judged = oracle.judged(plain)
+    with pytest.raises(
+            scheduler.UnsupportedAwaitError,
+            match="awaited a draw, and a run that drew is not judged yet"):
+        shrink.shrink(judged, explore.replay(judged, ("a", "b")))
+
+
+def test_places_of_a_run_that_drew_nothing_are_not_read(monkeypatch):
+    scenario = oversell.naive()
+    failure = explore.explore(scenario, range(20)).result
+    expected = shrink.shrink(scenario, failure)
+
+    def places(run: scheduler.RunResult) -> list:
+        raise AssertionError("the places of a run with no draws were read")
+
+    # Reading them takes the key of every value of the run, which a run
+    # that made no draws has no use for.
+    monkeypatch.setattr(configuration, "places", places)
+    assert shrink.shrink(scenario, failure) == expected
+
+
+def test_draw_that_a_run_made_before_its_first_call_is_held_as_well():
+    async def caller(ctx: scheduler.AgentContext) -> None:
+        await ctx.draw((("go", 1),))
+        await ctx.call("call_out", name=ctx.name)
+
+    scenario = scheduler.Scenario(
+        name="drawn-roll",
+        make_world=_Roll,
+        agents={"a": caller, "b": caller},
+        invariants=(
+            scheduler.Invariant(
+                "silence", lambda roll: "somebody called", every_step=False),
+        ),
+    )
+    failure = scheduler.run(
+        scenario, scheduler.RandomPolicy(0), scheduler.SeededSampler(0))
+    assert failure.violation is not None and len(failure.draws) == 2
+    # Both agents draw before any call, each at the place of an agent
+    # that has seen and done nothing. The one other order is given the
+    # same two draws and is no smaller: both must call out.
+    assert shrink.shrink(scenario, failure) == shrink.Shrunk(failure, 1, 0)

@@ -6,11 +6,13 @@ editors each value is worked out by hand, and with three it is held
 against that count. Then a seeded search, a trace file written by hand
 and weights that no draw takes. The stand-ins of the oversell and of the
 write skew come after them, in the same order. Editors of the tests' own
-that draw before their first call follow. The editors that may stop
-after a refusal come last: they break no invariant and are held to their
-control, as is the oversell of two units.
+that draw before their first call follow, then the editors that may
+stop after a refusal: they break no invariant and are held to their
+control, as is the oversell of two units. Shrinking comes last, held
+against every schedule that the draws of a failure allow.
 """
 
+import collections
 import dataclasses
 import fractions
 import itertools
@@ -18,11 +20,14 @@ from typing import Any
 
 import pytest
 
+from anyorder import configuration
 from anyorder import explore
 from anyorder import oracle
 from anyorder import scheduler
+from anyorder import shrink
 from anyorder import solve
 from anyorder import tracefile
+from anyorder import values
 from anyorder.scenarios import lost_update
 from anyorder.scenarios import oversell
 from anyorder.scenarios import write_skew
@@ -1087,3 +1092,170 @@ def test_search_finds_an_editor_that_stopped_only_through_its_control():
         "order of 'lost-update-cas' leaves", 4)
     text = tracefile.dumps(held, run)
     assert tracefile.replay(held, tracefile.loads(text)) == run
+
+
+class _NoDrawThere(Exception):
+    """A run came to a place where the run it is held to made no draw."""
+
+
+class _DrawsOf:
+    """A sampler of the tests' own: the draws of a run, each at its place."""
+
+    def __init__(self, run: scheduler.RunResult) -> None:
+        self._held = {
+            place: draw.value for place, draw in configuration.places(run)}
+
+    def sample(self, agent: str, request: Any, moment: scheduler.Moment) -> Any:
+        place = (
+            agent, configuration.local_history(moment, agent),
+            values.key(request))
+        if place not in self._held:
+            raise _NoDrawThere
+        return self._held[place]
+
+
+def _failures_within(
+    scenario: scheduler.Scenario, run: scheduler.RunResult
+) -> list[scheduler.RunResult]:
+    """Every failure of a run's invariant that the draws of the run allow.
+
+    Every schedule is run to its end, with nothing of the shrinker. An
+    agent is given the draw that the given run made at the place it
+    stands at, and a schedule that brings an agent to a place with no
+    draw is left out.
+    """
+    draws = _DrawsOf(run)
+    found = []
+
+    def follow(script: tuple[str, ...]) -> None:
+        walk = _FirstWays(script)
+        try:
+            made = scheduler.run(scenario, walk, draws)
+        except _NoDrawThere:
+            made = None
+        if (made is not None and made.violation is not None
+                and made.violation.invariant == run.violation.invariant):
+            found.append(made)
+        firsts = [ways[0][0] for _, ways in walk.forks]
+        for at, (_, ways) in enumerate(walk.forks):
+            for name, _ in ways[1:]:
+                follow((*script, *firsts[:at], name))
+
+    follow(())
+    return found
+
+
+def test_lost_line_of_two_editors_that_choose_shrinks_with_its_draws():
+    scenario = _limited(lost_update.choosing(), 6)
+    failure = explore.explore(scenario, range(400)).result
+    # The run of the file written by hand: both read and draw, editor-1
+    # the compare-and-set and editor-2 the naive write, then both write.
+    assert failure.schedule == (_E1, _E2, _E1, _E2)
+    assert shrink.size(failure) == (3, 2)
+    shrunk = shrink.shrink(scenario, failure)
+    # Each draw is held where its editor has read the empty document.
+    # * editor-1 put off: editor-2 writes, and editor-1 reads its line,
+    #   where the run made no draw. Dropped.
+    # * editor-2 put off: the same the other way round. Dropped.
+    # * editor-1's blocks joined: editor-2 reads, editor-1 reads and
+    #   writes, editor-2 writes naively. Both are given their own draws,
+    #   editor-2 first now, and the run has 2 switches: kept.
+    # From there the two orders above are tried once more and dropped.
+    assert shrunk.result.schedule == (_E2, _E1, _E1, _E2)
+    assert [
+        (draw.agent, draw.value, draw.step) for draw in shrunk.result.draws
+    ] == [(_E2, "write", 1), (_E1, "write_if", 2)]
+    assert shrunk.result.violation == failure.violation
+    assert (shrunk.candidates, shrunk.dropped) == (5, 4)
+    text = tracefile.dumps(scenario, shrunk.result)
+    assert tracefile.replay(scenario, tracefile.loads(text)) == shrunk.result
+
+
+def _shrunk_over(
+    scenario: scheduler.Scenario, seeds: range
+) -> tuple[collections.Counter, int, int, int]:
+    """Shrinks the failure of every seed that has one.
+
+    Returns:
+        The sizes the shrunk runs end at, how many candidates were run
+        and how many dropped, and how many shrunk runs are above the
+        smallest failure that their draws allow.
+    """
+    ends: collections.Counter = collections.Counter()
+    candidates = dropped = above = 0
+    for seed in seeds:
+        failure = explore.explore(scenario, [seed])
+        if failure is None:
+            continue
+        shrunk = shrink.shrink(scenario, failure.result)
+        size = shrink.size(shrunk.result)
+        ends[size] += 1
+        candidates += shrunk.candidates
+        dropped += shrunk.dropped
+        within = _failures_within(scenario, failure.result)
+        # A shrunk run uses draws of the run it came from and no others.
+        assert shrunk.result in within
+        smallest = min(map(shrink.size, within))
+        assert size >= smallest
+        above += size > smallest
+    return ends, candidates, dropped, above
+
+
+@pytest.mark.parametrize(
+    "build,failing,candidates,dropped",
+    [
+        (lambda: _limited(lost_update.choosing(), 6), 57, 204, 174),
+        (lambda: _limited(lost_update.overwriting(), 6), 56, 199, 0),
+        (lambda: _limited(lost_update.guessing(), 6), 56, 199, 0),
+        (lambda: _limited(_held_quitting(2, *_EVEN), 6), 56, 199, 0),
+        (oversell.choosing, 57, 300, 0),
+        (write_skew.choosing, 57, 204, 0),
+    ],
+    ids=["choosing", "overwriting", "guessing", "quitting", "oversell",
+         "write-skew"])
+def test_failure_of_two_stand_ins_shrinks_to_the_smallest_its_draws_allow(
+    build, failing, candidates, dropped
+):
+    # One agent reads, the other runs to its end, the first finishes: 2
+    # switches and 2 agents, as for the scenarios that do not draw.
+    # Editors that draw after a refusal lose no candidate. The draw of
+    # the found run is held where its editor was refused after it read
+    # the empty document, and a candidate either brings that editor
+    # there again or has nobody refused, so that nobody draws. A
+    # schedule in which the other editor is the one refused would come
+    # to a place with no draw. Joining the blocks of the editor that was
+    # refused makes one, and the search never comes to it: joining the
+    # other's blocks is tried first and kept, and no move of the kept
+    # run makes one. An editor that draws after each read has another
+    # place once it reads the other's line, so the serial candidates are
+    # dropped.
+    ends, ran, lost, above = _shrunk_over(build(), range(200))
+    assert ends == {(2, 2): failing}
+    assert (ran, lost, above) == (candidates, dropped, 0)
+
+
+@pytest.mark.parametrize(
+    "build,ends,candidates,dropped,above",
+    [
+        (lambda: _limited(lost_update.choosing(3), 12),
+         {(2, 2): 16, (3, 3): 32, (4, 3): 13}, 489, 444, 1),
+        (lambda: _limited(lost_update.overwriting(3), 12),
+         {(2, 2): 38, (3, 3): 12, (4, 3): 3}, 405, 34, 0),
+        (lambda: oversell.choosing(2, 3),
+         {(3, 3): 40, (4, 3): 19}, 603, 310, 2),
+        (lambda: write_skew.choosing(3),
+         {(3, 3): 20, (4, 3): 14}, 255, 96, 0),
+    ],
+    ids=["choosing", "overwriting", "oversell-of-two-units", "write-skew"])
+def test_failure_of_three_stand_ins_shrinks_within_the_draws_it_made(
+    build, ends, candidates, dropped, above
+):
+    # A shrunk run is the smallest failure only among the runs that the
+    # draws of the found run allow, and those are few where an agent
+    # draws after each read: most candidates of three editors that
+    # choose are dropped, and a failure that took all three editors
+    # stays at three. The shrinker is a search by single moves, so here
+    # and there it ends above the smallest failure its draws allow, as
+    # it does where nothing is drawn.
+    assert _shrunk_over(build(), range(100)) == (
+        ends, candidates, dropped, above)

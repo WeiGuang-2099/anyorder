@@ -119,6 +119,19 @@ def places(
     return placed
 
 
+def place(moment: scheduler.Moment, agent: str, request: Any) -> Hashable:
+    """Returns the place an agent stands at as it asks for a draw.
+
+    It is the place that places gives for that draw once the run is over.
+
+    Args:
+        moment: The run as a sampler is shown it.
+        agent: The agent that draws.
+        request: What it asks to draw from.
+    """
+    return agent, local_history(moment, agent), values.key(request)
+
+
 class TableSampler:
     """Draws from written distributions, one draw for each place in a table.
 
@@ -157,13 +170,12 @@ class TableSampler:
                 or the place holds an integer too long for this Python to
                 write, and with that no draw.
         """
-        place = (
-            agent, local_history(moment, agent), values.key(request))
-        if place not in self.held:
+        stood_at = place(moment, agent, request)
+        if stood_at not in self.held:
             try:
                 # Written with ascii: how Python shows a character outside
                 # it depends on the version.
-                written = ascii(place)
+                written = ascii(stood_at)
             except ValueError:
                 # A call carries an integer of any length, and Python
                 # writes none above a number of digits that is its own
@@ -174,8 +186,8 @@ class TableSampler:
                     "write, and a table writes a place out to seed its "
                     "draw") from None
             rng = random.Random(f"{self._written_seed} {written}")
-            self.held[place] = scheduler.pick(agent, request, rng)
-        return self.held[place]
+            self.held[stood_at] = scheduler.pick(agent, request, rng)
+        return self.held[stood_at]
 
 
 def _read(

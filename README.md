@@ -31,7 +31,7 @@ Early. What works today:
   each agent that waits or draws has seen and done, is a value that a
   search can look up by.
 * Shrinking of a failing schedule toward fewer context switches, then fewer
-  agents.
+  agents. A run that drew is shrunk with the draws it made and no others.
 * Trace files. A run is written as JSON lines, read back and replayed. A
   file that replays to another trace than it holds is refused.
 * A serial-equivalence oracle. A run fails when it leaves its world in a
@@ -203,7 +203,11 @@ entries do, so both writes go through.
 * `shrink.shrink` looks for a smaller failure of the same invariant: fewer
   context switches before the invariant breaks, then fewer agents among
   the steps up to there. It moves steps of the failing schedule, runs each
-  candidate, and replays the one it keeps before going on from it.
+  candidate, and replays the one it keeps before going on from it. The
+  draws of the failing run are held, each at the place it was made at: its
+  agent, what the agent had seen and done, and what it asked to draw from.
+  A candidate is given those, and one that brings an agent to a place with
+  no draw is dropped and counted.
 * `tracefile.dumps` gives a run as the text of a trace file: JSON lines,
   one that names the format, its version and the scenario, one for each
   step with its agent, its call and the result, one for each draw, where
@@ -353,12 +357,18 @@ its world needs none.
   sampler does not, and an exhaustive search of a scenario that draws
   takes one: it refuses a sampler that gives an agent two draws at one
   place, by the place or because the run cannot follow the start of its
-  schedule. Shrinking and the serial-equivalence oracle do not take a
-  scenario whose agents draw yet: `shrink.shrink` and `oracle.judge`
-  refuse a run that made draws before they run anything,
-  `oracle.serial_outcomes` ends with an error at the first draw, and so
-  does a run of a scenario that `oracle.judged` gave, also where no
-  serial order comes to that draw.
+  schedule. The serial-equivalence oracle does not take a scenario whose
+  agents draw yet: `oracle.judge` refuses a run that made draws before it
+  runs anything, `oracle.serial_outcomes` ends with an error at the first
+  draw, and so does a run of a scenario that `oracle.judged` gave, also
+  where no serial order comes to that draw.
+* A run that drew is shrunk within its own draws. No draw is made for a
+  candidate, so one that brings an agent to a place where the found run
+  made no draw is dropped, also where it had already broken the invariant
+  with a smaller size before it came there. The shrunk run is at best the
+  smallest failure among the runs that those draws allow, and those are
+  few where an agent draws after each thing it reads. Any other error
+  under a candidate ends the search.
 * A table sampler seeds a generator for every draw it has not made yet,
   with the local history of the agent written out, which costs far more
   than a draw of the seeded sampler. And at every draw, held or not, it
@@ -399,11 +409,11 @@ its world needs none.
   hundred calls of Python's stack, and twice as many before Python 3.12,
   so a run that is started from deep inside other calls can end in a
   RecursionError where a shallower value would run. The key of such a
-  value, which a table sampler and a configuration make, needs about two
-  hundred under every Python. Before Python 3.12 a table sampler, and
-  whatever looks a configuration up, needs up to about a hundred more for
-  a dict nested that deep: writing a place out and comparing two keys
-  count there as well.
+  value, which a table sampler, a configuration and the shrinker of a run
+  that drew make, needs about two hundred under every Python. Before
+  Python 3.12 a table sampler, and whatever looks a configuration up,
+  needs up to about a hundred more for a dict nested that deep: writing a
+  place out and comparing two keys count there as well.
 * Agents that share an object outside every call, such as a list both
   were built with, still share it. The scheduler sees calls and nothing
   else.
