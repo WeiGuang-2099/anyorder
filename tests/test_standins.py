@@ -5,7 +5,8 @@ outcome of every draw. The stand-ins of the lost update follow: with two
 editors each value is worked out by hand, and with three it is held
 against that count. Then a seeded search, a trace file written by hand
 and weights that no draw takes. The stand-ins of the oversell and of the
-write skew come after them, in the same order.
+write skew come after them, in the same order. Editors of the tests' own
+that draw before their first call come last.
 """
 
 import dataclasses
@@ -835,3 +836,63 @@ def test_best_scheduler_lets_the_naive_doctor_leave_last():
 def test_rota_of_doctors_that_choose_needs_a_doctor():
     with pytest.raises(ValueError, match="at least 1 doctor, not 0"):
         write_skew.choosing(doctors=0)
+
+
+def _drawing_first(
+    editors: int, right: int, wrong: int
+) -> scheduler.Scenario:
+    """Editors of the tests' own that draw their write before any call.
+
+    Each draws once, the compare-and-set or the naive write, and keeps
+    to it at every write, where an editor of the package draws anew
+    after each read.
+    """
+    request = (("write_if", right), ("write", wrong))
+
+    async def editor(ctx: scheduler.AgentContext) -> None:
+        tool = await ctx.draw(request)
+        while True:
+            version, lines = await ctx.call("read")
+            mine = (*lines, ctx.name)
+            if tool == "write":
+                await ctx.call("write", lines=mine)
+                return
+            wrote = await ctx.call("write_if", version=version, lines=mine)
+            if wrote is True:
+                return
+
+    given = lost_update.cas(editors)
+    return dataclasses.replace(
+        given, name="lost-update-drawn-first",
+        agents=dict.fromkeys(given.agents, editor))
+
+
+@pytest.mark.parametrize(
+    "editors,weights,uniform,best,longest",
+    [
+        (2, _EVEN, Fraction(1, 4), Fraction(3, 4), 8),
+        (2, _MOSTLY, Fraction(1, 20), Fraction(19, 100), 8),
+        (3, _EVEN, Fraction(71, 144), Fraction(7, 8), 15),
+        (3, _MOSTLY, Fraction(133, 1200), Fraction(271, 1000), 15),
+    ])
+def test_best_scheduler_knows_every_draw_made_before_the_first_call(
+    editors, weights, uniform, best, longest
+):
+    scenario = _drawing_first(editors, *weights)
+    # Every agent is started before the first choice, and a draw is made
+    # at once. So the best scheduler that sees what has happened has seen
+    # every draw of these editors before it chooses anything, and is the
+    # one that knows the table: the adaptive value is the clairvoyant
+    # one. Where an editor draws after a refusal the two are apart with
+    # two editors already, as the tests above work out.
+    # The value itself: a line is lost exactly when some editor is naive.
+    # The scheduler lets that one read, lets another write, and lets it
+    # write. With p the chance of the compare-and-set that is
+    # 1 - p ** 2 and 1 - p ** 3.
+    assert solve.adaptive(scenario).value == best
+    assert solve.clairvoyant(scenario) == best
+    assert solve.uniform(scenario) == uniform
+    assert _counted(scenario) == (uniform, best, longest)
+    run = solve.adaptive(scenario).failure
+    assert len(run.draws) == editors
+    assert {draw.step for draw in run.draws} == {0}
