@@ -4,11 +4,13 @@ The document's tools come first, then the naive editors with their counts
 worked out by hand, then the control. After them come shrinking, trace
 files and three wrong controls of the tests' own, which show what each
 oracle sees of an editor that handles a refused write badly. Documents
-whose compare-and-set raises come last.
+whose compare-and-set raises follow, and editors held to the control come
+last.
 """
 
 import collections
 import dataclasses
+import fractions
 import itertools
 from collections.abc import Sequence
 from typing import Any
@@ -19,6 +21,7 @@ from anyorder import explore
 from anyorder import oracle
 from anyorder import scheduler
 from anyorder import shrink
+from anyorder import solve
 from anyorder import tracefile
 from anyorder.scenarios import lost_update
 
@@ -614,3 +617,100 @@ def test_editor_whose_write_raises_every_time_never_ends():
         20)
     with pytest.raises(_StepLimitError, match="no call is left"):
         explore.replay(scenario, (_E1,) * 21)
+
+
+_NO_ORDER_OF_THE_CONTROL = "control-outcome"
+_EDIT_OR_NOT = (("edit", 1), ("decline", 1))
+
+
+async def _moody_editor(ctx: scheduler.AgentContext) -> None:
+    """The control's loop, with a draw after each read on whether to edit."""
+    while True:
+        version, lines = await ctx.call("read")
+        if await ctx.draw(_EDIT_OR_NOT) == "decline":
+            return
+        wrote = await ctx.call(
+            "write_if", version=version, lines=(*lines, ctx.name))
+        if wrote is True:
+            return
+
+
+def test_editor_that_gives_up_fails_the_check_against_the_control():
+    base = _edited_by(_meek_editor)
+    held = oracle.held_to(base, _control())
+    # No line is lost, so the invariant passes all 6 schedules. In the 4
+    # where both read the empty document the second write is refused,
+    # and the document ends with one line where every serial order of
+    # the control ends with two.
+    assert all(run.violation is None for run in _runs(base))
+    failing = [run for run in _runs(held) if run.violation]
+    assert len(failing) == 4
+    assert {run.violation.invariant for run in failing} == {
+        _NO_ORDER_OF_THE_CONTROL}
+    assert {run.violation.step for run in failing} == {4}
+    # One after another nobody is refused, so the editors themselves
+    # leave what the control leaves, and the oracle fails the same runs.
+    assert [run.violation is None for run in _runs(held)] == [
+        run.violation is None for run in _runs(oracle.judged(base))]
+    # After the first read, the same editor writes with 1/2, and with 1/2
+    # the other reads the empty document as well.
+    assert solve.uniform(held) == fractions.Fraction(1, 2)
+
+
+def test_naive_editors_held_to_the_control_report_their_lost_line_first():
+    base = lost_update.naive()
+    held = oracle.held_to(base, _control())
+    # 4 of the 6 schedules lose a line, and a run keeps its first
+    # violation: the scenario's own, asked after every step. The other 2
+    # are serial orders and leave what the control leaves.
+    assert [run.violation for run in _runs(held)] == [
+        run.violation for run in _runs(base)]
+
+
+def test_editors_that_draw_are_held_to_the_control_and_not_judged():
+    base = _edited_by(_moody_editor)
+    # An editor draws in every serial order, so the oracle has no serial
+    # outcomes of these editors.
+    with pytest.raises(
+            scheduler.UnsupportedAwaitError,
+            match="^agent 'editor-1' awaited a draw, and the run has no "
+                  "sampler$"):
+        oracle.judged(base)
+    held = oracle.held_to(base, _control())
+    failure = explore.explore(held, range(20))
+    assert failure is not None
+    assert failure.result.draws
+    assert failure.result.violation.invariant == _NO_ORDER_OF_THE_CONTROL
+    text = tracefile.dumps(held, failure.result)
+    assert tracefile.replay(held, tracefile.loads(text)) == failure.result
+    # The scenario as it was has no such check, so its run ends otherwise
+    # than the file says.
+    with pytest.raises(scheduler.ReplayDivergenceError):
+        tracefile.replay(base, tracefile.loads(text))
+
+
+def test_editors_that_may_decline_fail_the_check_one_after_another_too():
+    base = _edited_by(_moody_editor)
+    held = oracle.held_to(base, _control())
+    half = fractions.Fraction(1, 2)
+    # These editors lose no line, whatever they draw.
+    assert solve.clairvoyant(base) == 0
+    # The control leaves both lines, so a run passes the check only if
+    # no editor ever declines: the check is not about schedules alone.
+    # * One after another each editor draws once: 1 - 1/4.
+    for order in itertools.permutations(base.agents):
+        assert solve.serial(held, order) == 1 - half ** 2
+    # * Uniform. X reads first and edits with 1/2. With 1/2 it writes
+    #   before the other reads, and the other edits with 1/2. With 1/2
+    #   both have read the empty document: the other edits with 1/2, one
+    #   of the two is refused, reads again and edits with 1/2. A run
+    #   passes with 1/2 * (1/2 * 1/2 + 1/2 * 1/4) = 3/16.
+    assert solve.uniform(held) == 1 - fractions.Fraction(3, 16)
+    # * Adaptive. The scheduler lets both read first, so that one is
+    #   refused and draws again: 3 draws, 1 - 1/8.
+    assert solve.adaptive(held).value == 1 - half ** 3
+    # * Clairvoyant. An editor draws where it has read the empty
+    #   document, where it has read the other's line, and where it reads
+    #   again after a refusal. The scheduler that knows the table can
+    #   bring either editor to each of its 3 places: 1 - 1/64.
+    assert solve.clairvoyant(held) == 1 - half ** 6

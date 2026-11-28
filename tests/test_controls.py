@@ -42,6 +42,7 @@ def test_control_differs_from_its_scenario_only_in_the_agent(
     assert type(control.make_world()) is type(scenario.make_world())
     assert vars(control.make_world()) == vars(scenario.make_world())
     assert control.invariants == scenario.invariants
+    assert control.snapshot is scenario.snapshot
     assert list(control.agents) == list(scenario.agents)
     (broken,) = set(scenario.agents.values())
     (fixed,) = set(control.agents.values())

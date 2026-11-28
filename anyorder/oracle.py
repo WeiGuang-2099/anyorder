@@ -19,6 +19,10 @@ judged gives the verdict another way: as one more invariant of the
 scenario, asked of the world of the run itself once every agent has
 finished. A failure that only the oracle sees is then a violation like
 any other, with the state the run left in its message.
+
+held_to asks another question of a scenario whose agents draw, which
+judged does not take: whether a run leaves a state that some serial order
+of the scenario's control leaves. The control does not draw.
 """
 
 from __future__ import annotations
@@ -103,10 +107,7 @@ def serial_outcomes(scenario: scheduler.Scenario) -> SerialOutcomes:
         TypeError: The snapshot gave a value that cannot be hashed.
         UnsupportedAwaitError: An agent drew.
     """
-    if scenario.snapshot is None:
-        raise scheduler.MissingSnapshotError(
-            f"the scenario {scenario.name!r} has no snapshot, so its runs "
-            "leave no outcome to compare")
+    _expect_snapshot(scenario)
     orders: dict[Hashable, list[Order]] = {}
     for order in itertools.permutations(sorted(scenario.agents)):
         run, outcome = _observe(
@@ -228,6 +229,84 @@ def judged(scenario: scheduler.Scenario) -> scheduler.Scenario:
         invariants=(
             *scenario.invariants,
             scheduler.Invariant("serial-outcome", check, every_step=False)))
+
+
+def held_to(
+    scenario: scheduler.Scenario, control: scheduler.Scenario
+) -> scheduler.Scenario:
+    """Returns a scenario whose runs must end as its control can end.
+
+    It is the scenario with one more invariant, asked at the end and
+    after its own: the state the run left is the outcome of some serial
+    order of the control. The agents are the scenario's own and may
+    draw, which judged does not take: the serial orders that are run
+    here are the control's, and a control does not draw.
+
+    So an agent that gives up after a refusal, and breaks no invariant
+    by it, fails where that leaves a state the control never leaves.
+
+    This is not the oracle's own test, which goes by the serial orders
+    of the scenario's own agents. Agents that leave another state than
+    their control when they run one after another fail this check in a
+    serial order, and such a failure is not one of a schedule. They can
+    also pass it under a schedule that happens to leave a state of the
+    control. The failures are those of a schedule where every serial
+    order of the scenario passes the check, whatever is drawn, which
+    solve.serial says.
+
+    The states are compared as the two snapshots give them, so the
+    control must differ from the scenario in its agents only. That is
+    not checked here.
+
+    A run that breaks an invariant of the scenario itself is reported
+    for that one, and a trace file of a run of the scenario returned
+    here replays on that scenario, as with judged. As there, a shrunk
+    run can leave another state that fails the check than the run it
+    came from. A scenario that is held twice has two checks of one
+    name. Their messages name the control, so they tell the two apart
+    where the controls have different names.
+
+    Args:
+        scenario: What to check. Its snapshot gives the state of a world.
+        control: Whose serial orders say which states pass. They are run
+            here, once, as serial_outcomes runs them.
+
+    Raises:
+        ReplayDivergenceError: A serial order of the control did not give
+            the same trace and the same outcome twice.
+        MissingSnapshotError: The scenario or the control has no
+            snapshot. Nothing has run.
+        TypeError: The snapshot of the control gave a value that cannot
+            be hashed. The snapshot of the scenario is not asked here.
+            The check asks it at the end of a run that broke nothing
+            before, and such a value of it ends that run. Whatever looks
+            runs up by the state asks it sooner.
+        UnsupportedAwaitError: An agent of the control drew in a serial
+            order.
+    """
+    _expect_snapshot(scenario)
+    serial = serial_outcomes(control)
+
+    def check(world: Any) -> str | None:
+        state = scheduler.state_of(scenario, world)
+        if state in serial.orders:
+            return None
+        return (
+            f"the run left {values.shown(state)}, which no serial order "
+            f"of {control.name!r} leaves")
+
+    return dataclasses.replace(
+        scenario,
+        invariants=(
+            *scenario.invariants,
+            scheduler.Invariant("control-outcome", check, every_step=False)))
+
+
+def _expect_snapshot(scenario: scheduler.Scenario) -> None:
+    if scenario.snapshot is None:
+        raise scheduler.MissingSnapshotError(
+            f"the scenario {scenario.name!r} has no snapshot, so its runs "
+            "leave no outcome to compare")
 
 
 def _ending_at_a_draw(

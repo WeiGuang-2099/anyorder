@@ -3,7 +3,8 @@
 The oversell comes first, with its counts worked out by hand. The worlds
 after it show what the oversell cannot: a failure that no agent reads, a
 control whose schedules are not serial orders, and what the oracle does
-not see.
+not see. The verdict as one more invariant follows, and the check of a
+scenario against its control comes last.
 """
 
 import collections
@@ -1724,3 +1725,210 @@ def test_judged_scenario_compares_states_as_the_oracle_does():
         assert run.violation is None
         assert not oracle.judge(
             serial, explore.replay(base, run.steps)).failed
+
+
+_NO_ORDER_OF_THE_CONTROL = "control-outcome"
+
+
+def test_scenario_held_to_its_control_has_one_more_check_at_the_end():
+    plain = oversell.naive(stock=2, buyers=2)
+    quiet = scheduler.Invariant(
+        "quiet", lambda inventory: None, every_step=False)
+    base = dataclasses.replace(plain, invariants=(*plain.invariants, quiet))
+    held = oracle.held_to(base, oversell.atomic(stock=2, buyers=2))
+    assert held.name == base.name
+    # Its agents are the scenario's own, with no watch for a draw.
+    assert held.agents == base.agents
+    assert held.make_world is base.make_world
+    assert held.snapshot is base.snapshot
+    # Its invariants are the scenario's own, and not the control's.
+    *own, added = held.invariants
+    assert tuple(own) == tuple(base.invariants)
+    assert added.name == _NO_ORDER_OF_THE_CONTROL
+    assert added.every_step is False
+    # A fresh world is no outcome of a serial order: both units are there.
+    assert added.check(base.make_world()) == (
+        "the run left (2, ()), which no serial order of 'oversell-atomic' "
+        "leaves")
+
+
+def test_serial_orders_of_the_control_are_run_once_and_the_scenario_not():
+    built = collections.Counter()
+
+    def counting(scenario: scheduler.Scenario) -> scheduler.Scenario:
+        def make_world() -> oversell.Inventory:
+            built[scenario.name] += 1
+            return scenario.make_world()
+        return dataclasses.replace(scenario, make_world=make_world)
+
+    held = oracle.held_to(
+        counting(oversell.naive(stock=2, buyers=2)),
+        counting(oversell.atomic(stock=2, buyers=2)))
+    # The 2 serial orders of the control, each twice.
+    assert built == {"oversell-atomic": 4}
+    run = explore.replay(held, _BOTH_READ_FIRST)
+    assert run.violation.invariant == _NO_ORDER_OF_THE_CONTROL
+    assert built == {"oversell-atomic": 4, "oversell-naive": 1}
+
+
+def test_scenario_held_to_its_control_fails_where_the_oracle_says_so():
+    # Two naive buyers of two units leave, one after another, what two
+    # atomic buyers leave. So the check against the control fails the 12
+    # schedules of 20 that the oracle fails.
+    base = oversell.naive(stock=2, buyers=2)
+    held = oracle.held_to(base, oversell.atomic(stock=2, buyers=2))
+    judged = oracle.judged(base)
+    runs = list(explore.exhaust(held))
+    assert len(runs) == 20
+    for run, other in zip(runs, explore.exhaust(judged), strict=True):
+        assert run.steps == other.steps
+        assert (run.violation is None) == (other.violation is None)
+    assert {run.violation for run in runs if run.violation} == {
+        scheduler.Violation(
+            _NO_ORDER_OF_THE_CONTROL,
+            f"the run left (1, {orders!r}), which no serial order of "
+            "'oversell-atomic' leaves", 6)
+        for orders in (_B1_B2, _B2_B1)}
+
+
+def _on_a_cell(name: str, agent: scheduler.Agent) -> scheduler.Scenario:
+    return scheduler.Scenario(
+        name=name, make_world=_Cell, agents={"a": agent, "b": agent},
+        invariants=(), snapshot=lambda cell: cell.value)
+
+
+def test_check_against_a_control_is_not_about_schedules_alone():
+    async def adds_two(ctx: scheduler.AgentContext) -> None:
+        await ctx.call("put", value=await ctx.call("read") + 2)
+
+    async def adds_one(ctx: scheduler.AgentContext) -> None:
+        await ctx.call("inc")
+
+    control = _on_a_cell("adding-one", adds_one)
+    held = oracle.held_to(_on_a_cell("adding-two", adds_two), control)
+    assert set(oracle.serial_outcomes(control).orders) == {2}
+    # One after another the agents leave 4, where the control leaves 2:
+    # they fail the check with no schedule to blame. And where both read
+    # 0 an update is lost, the cell ends at 2, and the run passes.
+    passed = {
+        run.schedule for run in explore.exhaust(held)
+        if run.violation is None}
+    assert passed == {
+        ("a", "b", "a", "b"), ("a", "b", "b", "a"),
+        ("b", "a", "a", "b"), ("b", "a", "b", "a")}
+    failed = [run for run in explore.exhaust(held) if run.violation]
+    assert {run.schedule for run in failed} == {
+        ("a", "a", "b", "b"), ("b", "b", "a", "a")}
+    assert {run.violation.message for run in failed} == {
+        "the run left 4, which no serial order of 'adding-one' leaves"}
+    for order in itertools.permutations("ab"):
+        assert solve.serial(held, order) == 1
+
+
+def test_scenario_held_twice_has_two_checks_of_one_name():
+    base = oversell.naive(stock=2, buyers=2)
+    once = oracle.held_to(base, oversell.atomic(stock=2, buyers=2))
+    twice = oracle.held_to(once, oversell.atomic(stock=1, buyers=2))
+    assert [invariant.name for invariant in twice.invariants] == [
+        "no-oversell", _NO_ORDER_OF_THE_CONTROL, _NO_ORDER_OF_THE_CONTROL]
+    # A message names its control, and here the two controls have one
+    # name as well, so only the state says which check failed: a serial
+    # run leaves no stock and two orders, which one unit never does.
+    run = explore.replay(twice, _ONE_THEN_THE_OTHER)
+    assert run.violation == scheduler.Violation(
+        _NO_ORDER_OF_THE_CONTROL,
+        f"the run left (0, {_B1_B2!r}), which no serial order of "
+        "'oversell-atomic' leaves", 6)
+
+
+def test_scenario_is_not_held_to_a_control_that_gives_no_serial_outcomes():
+    base = oversell.naive()
+    with pytest.raises(
+            scheduler.MissingSnapshotError,
+            match="^the scenario 'oversell-atomic' has no snapshot, so its "
+                  "runs leave no outcome to compare$"):
+        oracle.held_to(
+            base, dataclasses.replace(oversell.atomic(), snapshot=None))
+
+    async def flipper(ctx: scheduler.AgentContext) -> None:
+        await ctx.draw("coin")
+
+    drawing = scheduler.Scenario(
+        name="flipping", make_world=_Cells, agents={"a": flipper},
+        invariants=(), snapshot=_cells)
+    # The serial orders of the control are run with no sampler.
+    with pytest.raises(
+            scheduler.UnsupportedAwaitError,
+            match="^agent 'a' awaited a draw, and the run has no sampler$"):
+        oracle.held_to(base, drawing)
+
+
+def test_scenario_with_no_snapshot_is_held_to_no_control():
+    built = []
+
+    def make_world() -> oversell.Inventory:
+        built.append(None)
+        return oversell.Inventory(1)
+
+    control = dataclasses.replace(oversell.atomic(), make_world=make_world)
+    with pytest.raises(
+            scheduler.MissingSnapshotError,
+            match="^the scenario 'oversell-naive' has no snapshot, so its "
+                  "runs leave no outcome to compare$"):
+        oracle.held_to(
+            dataclasses.replace(oversell.naive(), snapshot=None), control)
+    # Nothing has run, of the control either.
+    assert not built
+    # Where neither has a snapshot it is the scenario that is named.
+    with pytest.raises(
+            scheduler.MissingSnapshotError,
+            match="^the scenario 'oversell-naive' has no snapshot"):
+        oracle.held_to(
+            dataclasses.replace(oversell.naive(), snapshot=None),
+            dataclasses.replace(control, snapshot=None))
+    assert not built
+
+
+def test_snapshot_of_a_held_scenario_is_first_asked_at_the_end_of_a_run():
+    base = dataclasses.replace(
+        oversell.naive(stock=2, buyers=2),
+        snapshot=lambda inventory: [inventory.stock])
+    # No run of the scenario is made here, so a state of it that cannot
+    # be hashed is not met here.
+    held = oracle.held_to(base, oversell.atomic(stock=2, buyers=2))
+    with pytest.raises(
+            TypeError,
+            match=r"^the snapshot of 'oversell-naive' gave \[0\], which "
+                  "cannot be hashed"):
+        explore.replay(held, _ONE_THEN_THE_OTHER)
+
+
+def test_shrunk_run_of_a_held_scenario_can_leave_another_state():
+    held = oracle.held_to(
+        oversell.naive(stock=2, buyers=2), oversell.atomic(stock=2, buyers=2))
+    failing = [
+        run for run in explore.exhaust(held) if run.violation is not None]
+    assert len(failing) == 12
+    other_state = 0
+    for run in failing:
+        shrunk = shrink.shrink(held, run).result
+        assert shrink.size(shrunk) == (2, 2)
+        assert shrunk.violation.invariant == _NO_ORDER_OF_THE_CONTROL
+        other_state += shrunk.violation.message != run.violation.message
+    # The shrinker holds a failure to the check it broke and not to the
+    # state it left, as for the judged scenario of these buyers: 4 of the
+    # 12 shrunk runs have the orders the other way round.
+    assert other_state == 4
+
+
+def test_check_against_a_control_shows_the_start_of_a_long_state():
+    base = dataclasses.replace(
+        oversell.naive(), snapshot=lambda inventory: "x" * 500)
+    control = dataclasses.replace(
+        oversell.atomic(), snapshot=lambda inventory: "y")
+    *_, added = oracle.held_to(base, control).invariants
+    message = added.check(base.make_world())
+    assert message.startswith("the run left 'xxx")
+    assert message.endswith(
+        ", which no serial order of 'oversell-atomic' leaves")
+    assert len(message) < 300
