@@ -4,7 +4,8 @@ A count of the tests' own comes first, over every schedule and every
 outcome of every draw. The stand-ins of the lost update follow: with two
 editors each value is worked out by hand, and with three it is held
 against that count. Then a seeded search, a trace file written by hand
-and weights that no draw takes.
+and weights that no draw takes. The stand-in of the oversell comes after
+them, in the same order.
 """
 
 import dataclasses
@@ -19,6 +20,7 @@ from anyorder import scheduler
 from anyorder import solve
 from anyorder import tracefile
 from anyorder.scenarios import lost_update
+from anyorder.scenarios import oversell
 
 Fraction = fractions.Fraction
 
@@ -31,6 +33,7 @@ _WEIGHTS = [_EVEN, _MOSTLY, _SELDOM]
 _WEIGHT_IDS = ["one-in-two", "nine-in-ten", "one-in-four"]
 
 _E1, _E2 = "editor-1", "editor-2"
+_B1, _B2 = "buyer-1", "buyer-2"
 # A failure of two editors that choose their write, as a trace file holds
 # it: line 1 opens it, each editor reads the empty document and draws
 # right after, editor-1 writes with the compare-and-set, and editor-2
@@ -568,3 +571,142 @@ def test_weight_that_is_no_positive_integer_ends_a_run_at_its_first_draw():
     assert _serial_values(scenario) == {0}
     with pytest.raises(scheduler.UnsupportedValueError):
         solve.uniform(scenario)
+
+
+@pytest.mark.parametrize(
+    "weights,uniform,adaptive,round_robin",
+    [
+        (_EVEN, Fraction(1, 4), Fraction(3, 4), Fraction(1, 2)),
+        (_MOSTLY, Fraction(1, 20), Fraction(19, 100), Fraction(1, 10)),
+        (_SELDOM, Fraction(3, 8), Fraction(15, 16), Fraction(3, 4)),
+    ],
+    ids=_WEIGHT_IDS)
+def test_two_buyers_that_choose_oversell_one_unit_as_worked_out(
+    weights, uniform, adaptive, round_robin
+):
+    scenario = oversell.choosing(1, 2, *weights)
+    # A buyer reads the stock and, if any is left, draws how it buys:
+    # the one reserve call with a chance of p, the naive pair of calls
+    # with q = 1 - p. The naive pair places its order whatever the stock
+    # is by then, and a reserve gets a unit only while one is left. So
+    # two orders are placed against the one unit when both have read 1
+    # and either both are naive, or one is and the other's reserve comes
+    # before the naive write of the stock.
+    # * Uniform. X reads first, and its next call waits beside the
+    #   other's read. With 1/2 that call comes first, and the other
+    #   reads 0 and stops. With 1/2 both have read 1: both are naive
+    #   with q * q, and one is with 2 * p * q, where the reserve comes
+    #   before the write with 1/2. That is q * q + p * q = q, so q / 2.
+    # * Adaptive. The scheduler lets both read and has seen both draws.
+    #   Unless both reserve, it lets a reserve come first: 1 - p * p.
+    # * Clairvoyant. A buyer draws only where it has read 1, so the same
+    #   two draws decide: 1 - p * p.
+    # * Round robin. Both read, buyer-1 takes the unit with its next
+    #   call, and buyer-2 places an order if it is naive: q.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == adaptive
+    assert solve.clairvoyant(scenario) == adaptive
+    assert solve.round_robin(scenario) == round_robin
+    # One after another, the second buyer reads 0.
+    assert _serial_values(scenario) == {0}
+    # Two reads, two draws and two naive pairs.
+    assert _counted(scenario) == (uniform, adaptive, 8)
+
+
+@pytest.mark.parametrize("weights", _WEIGHTS, ids=_WEIGHT_IDS)
+def test_two_buyers_that_choose_never_oversell_two_units(weights):
+    scenario = oversell.choosing(2, 2, *weights)
+    # Each buyer places one order at most. What two naive buyers lose
+    # here is a decrement of the stock, which this invariant does not
+    # see.
+    assert solve.uniform(scenario) == 0
+    assert solve.adaptive(scenario).value == 0
+    assert solve.clairvoyant(scenario) == 0
+    assert _counted(scenario) == (0, 0, 8)
+
+
+@pytest.mark.parametrize(
+    "stock,weights,uniform,adaptive,clairvoyant",
+    [
+        (1, _EVEN, Fraction(7, 18), Fraction(7, 8), Fraction(7, 8)),
+        (1, _MOSTLY,
+         Fraction(13, 150), Fraction(271, 1000), Fraction(271, 1000)),
+        (2, _EVEN, Fraction(1, 2), Fraction(7, 8), Fraction(63, 64)),
+        (2, _MOSTLY,
+         Fraction(17, 150), Fraction(271, 1000), Fraction(468559, 1000000)),
+    ])
+def test_values_of_three_buyers_are_those_of_the_tests_own_count(
+    stock, weights, uniform, adaptive, clairvoyant
+):
+    scenario = oversell.choosing(stock, 3, *weights)
+    # The uniform value is held against the count of every run. The
+    # other two have a shape, with p the chance of a reserve.
+    # * Adaptive. The scheduler lets all three read the full stock and
+    #   has seen their draws. If one is naive it lets every reserve come
+    #   before every naive write. A naive buyer places its order whatever
+    #   the stock is, and the reserves take what the stock has, so k
+    #   naive buyers and 3 - k reserves place k orders and the smaller of
+    #   3 - k and the stock, which is more than the stock for k of 1, 2
+    #   and 3: 1 - p ** 3, which is 7/8 and 271/1000.
+    # * Clairvoyant, one unit. A buyer draws only where it has read 1,
+    #   so the same three draws decide.
+    # * Clairvoyant, two units. A buyer also draws where it has read 1.
+    #   The scheduler that knows the table can have any one buyer read 2
+    #   or read 1, after another's reserve, and sells the other unit by
+    #   a reserve before that buyer's naive order. So one naive draw at
+    #   any of the 6 places is enough: 1 - p ** 6, which is 63/64 and
+    #   468559/1000000.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == adaptive
+    assert solve.clairvoyant(scenario) == clairvoyant
+    # Three reads, three draws and three naive pairs.
+    assert _counted(scenario) == (uniform, adaptive, 12)
+    assert _serial_values(scenario) == {0}
+
+
+def test_buyer_that_has_nothing_to_choose_draws_nothing_and_stops():
+    scenario = oversell.choosing()
+    # One after another: buyer-1 reads 1, draws and reserves, and
+    # buyer-2 reads 0 and stops with no draw.
+    run = scheduler.run(
+        scenario, scheduler.ReplayPolicy((_B1, _B1, _B2)), _Told("reserve"))
+    assert [(step.agent, step.tool) for step in run.steps] == [
+        (_B1, "read_stock"), (_B1, "reserve"), (_B2, "read_stock")]
+    assert [(draw.agent, draw.step) for draw in run.draws] == [(_B1, 1)]
+    # Both read 1 and draw the reserve. The second reserve gets nothing,
+    # and its buyer makes no further call.
+    run = scheduler.run(
+        scenario, scheduler.ReplayPolicy((_B1, _B2, _B1, _B2)),
+        _Told("reserve", "reserve"))
+    assert [(step.tool, step.result) for step in run.steps] == [
+        ("read_stock", 1), ("read_stock", 1), ("reserve", True),
+        ("reserve", False)]
+    assert run.violation is None
+
+
+def test_builder_of_buyers_hands_on_the_weights_as_they_are_given():
+    given = oversell.choosing(1, 2, *_SELDOM)
+    made = dataclasses.replace(
+        given,
+        agents=dict.fromkeys(given.agents, oversell.choosing_buyer(*_SELDOM)))
+    # The right way first: 1 chance in 4, so q / 2 with q = 3/4.
+    assert solve.uniform(made) == solve.uniform(given) == Fraction(3, 8)
+    # With no weights given each way has the weight 1.
+    assert solve.uniform(oversell.choosing()) == Fraction(1, 4)
+
+
+def test_best_scheduler_lets_a_reserve_come_before_a_naive_order():
+    scenario = oversell.choosing()
+    assert scenario.name == "oversell-choosing"
+    run = solve.adaptive(scenario).failure
+    # Both read 1. buyer-1 drew the reserve and buyer-2 the naive pair,
+    # so the reserve takes the unit first and the naive order follows.
+    assert run.schedule == (_B1, _B2, _B1, _B2, _B2)
+    assert [(draw.agent, draw.value, draw.step) for draw in run.draws] == [
+        (_B1, "reserve", 1), (_B2, "write_stock", 2)]
+    for draw in run.draws:
+        assert draw.request == (("reserve", 1), ("write_stock", 1))
+    assert run.violation.invariant == "no-oversell"
+    assert run.violation.step == 5
+    text = tracefile.dumps(scenario, run)
+    assert tracefile.replay(scenario, tracefile.loads(text)) == run

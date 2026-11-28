@@ -21,11 +21,15 @@ from anyorder.scenarios import write_skew
     (lost_update.overwriting(editors=3, right=9, wrong=1),
      lost_update.cas(editors=3)),
     (lost_update.guessing(), lost_update.cas()),
+    (oversell.choosing(), oversell.atomic()),
+    (oversell.choosing(stock=2, buyers=3, right=9, wrong=1),
+     oversell.atomic(stock=2, buyers=3)),
 ], ids=["oversell", "oversell-of-two-units", "lost-update",
         "lost-update-of-three", "write-skew",
         "write-skew-fix-that-fails-of-three",
         "lost-update-that-chooses", "lost-update-that-overwrites-of-three",
-        "lost-update-that-guesses"])
+        "lost-update-that-guesses", "oversell-that-chooses",
+        "oversell-of-two-units-that-chooses"])
 def test_control_differs_from_its_scenario_only_in_the_agent(
         scenario, control):
     # Every scenario with a bug has a control that differs only in the
