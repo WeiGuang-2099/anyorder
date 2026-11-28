@@ -6,7 +6,9 @@ editors each value is worked out by hand, and with three it is held
 against that count. Then a seeded search, a trace file written by hand
 and weights that no draw takes. The stand-ins of the oversell and of the
 write skew come after them, in the same order. Editors of the tests' own
-that draw before their first call come last.
+that draw before their first call follow. The editors that may stop
+after a refusal come last: they break no invariant and are held to their
+control, as is the oversell of two units.
 """
 
 import dataclasses
@@ -17,6 +19,7 @@ from typing import Any
 import pytest
 
 from anyorder import explore
+from anyorder import oracle
 from anyorder import scheduler
 from anyorder import solve
 from anyorder import tracefile
@@ -896,3 +899,191 @@ def test_best_scheduler_knows_every_draw_made_before_the_first_call(
     run = solve.adaptive(scenario).failure
     assert len(run.draws) == editors
     assert {draw.step for draw in run.draws} == {0}
+
+
+def _held_quitting(
+    editors: int, right: int, wrong: int
+) -> scheduler.Scenario:
+    """Editors that may stop after a refusal, held to their control.
+
+    The control goes through the guard, as every run of it does: its
+    serial orders are run when the scenario is held to it.
+    """
+    return oracle.held_to(
+        lost_update.quitting(editors, right, wrong),
+        _limited(lost_update.cas(editors), editors * (editors + 1)))
+
+
+@pytest.mark.parametrize("editors", [2, 3])
+@pytest.mark.parametrize("weights", _WEIGHTS, ids=_WEIGHT_IDS)
+def test_editors_that_may_stop_after_a_refusal_break_no_invariant(
+    editors, weights
+):
+    scenario = lost_update.quitting(editors, *weights)
+    # An editor that stops stores nothing, so no line that the document
+    # held is gone: one was never added.
+    assert solve.uniform(scenario) == 0
+    assert solve.adaptive(scenario).value == 0
+    if editors == 2:
+        assert solve.clairvoyant(scenario) == 0
+
+
+@pytest.mark.parametrize(
+    "weights,uniform,adaptive,clairvoyant",
+    [
+        (_EVEN, Fraction(1, 4), Fraction(1, 2), Fraction(3, 4)),
+        (_MOSTLY, Fraction(1, 20), Fraction(1, 10), Fraction(19, 100)),
+        (_SELDOM, Fraction(3, 8), Fraction(3, 4), Fraction(15, 16)),
+    ],
+    ids=_WEIGHT_IDS)
+def test_two_editors_that_may_stop_leave_a_line_out_as_worked_out(
+    weights, uniform, adaptive, clairvoyant
+):
+    scenario = _held_quitting(2, *weights)
+    # Held to the control, a run fails where it leaves another document
+    # than two compare-and-set editors leave one after another, which is
+    # both lines at version 2. An editor that stops after a refusal
+    # leaves one line at version 1. It draws as the editors that
+    # overwrite and that guess do, after a refusal, with a chance of p
+    # to read again and of q = 1 - p to stop, so the values are theirs:
+    # q / 2 under uniform scheduling, q for the best scheduler that sees
+    # what has happened, 1 - p * p for the one that knows the table, and
+    # q for round robin.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == adaptive
+    assert solve.clairvoyant(scenario) == clairvoyant
+    assert solve.round_robin(scenario) == adaptive
+    # One after another nobody is refused, and nobody draws.
+    assert _serial_values(scenario) == {0}
+    assert _counted(scenario) == (uniform, adaptive, 7)
+    for value in (solve.uniform, solve.clairvoyant):
+        assert value(scenario, lookup=False) == value(scenario)
+
+
+@pytest.mark.parametrize(
+    "weights,uniform,adaptive",
+    [
+        (_EVEN, Fraction(151, 288), Fraction(7, 8)),
+        (_MOSTLY, Fraction(1501, 12000), Fraction(271, 1000)),
+        (_SELDOM, Fraction(539, 768), Fraction(63, 64)),
+    ],
+    ids=_WEIGHT_IDS)
+def test_values_of_three_editors_that_may_stop_are_those_of_the_count(
+    weights, uniform, adaptive
+):
+    scenario = _held_quitting(3, *weights)
+    # The values of three editors that overwrite: to a scheduler it is
+    # the same whether a refused editor stores stale lines or stops, a
+    # run fails in the same places.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == adaptive
+    assert _counted(scenario) == (uniform, adaptive, 15)
+    assert _serial_values(scenario) == {0}
+
+
+@pytest.mark.parametrize(
+    "weights,uniform,best",
+    [
+        (_EVEN, Fraction(1, 4), Fraction(3, 4)),
+        (_MOSTLY, Fraction(1, 20), Fraction(19, 100)),
+        (_SELDOM, Fraction(3, 8), Fraction(15, 16)),
+    ],
+    ids=_WEIGHT_IDS)
+def test_two_buyers_that_choose_lose_a_decrement_of_two_units_as_worked_out(
+    weights, uniform, best
+):
+    scenario = oracle.held_to(
+        oversell.choosing(2, 2, *weights), oversell.atomic(2, 2))
+    # Two atomic buyers leave no stock and two orders. Two buyers that
+    # choose place two orders as well, and leave a unit in stock when
+    # both have read 2 and a naive write of 1 comes after the other's
+    # decrement: both are naive, or one is and the other's reserve comes
+    # before its write. A naive draw of a buyer that has read 1 loses
+    # nothing. So the values are those of one unit, with p the chance of
+    # a reserve and q = 1 - p: q / 2 under uniform scheduling, and
+    # 1 - p * p for both of the best schedulers.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == best
+    assert solve.clairvoyant(scenario) == best
+    assert _serial_values(scenario) == {0}
+    assert _counted(scenario) == (uniform, best, 8)
+
+
+def test_editor_that_may_stop_draws_nothing_after_an_error_of_its_write():
+    scenario = _limited(
+        dataclasses.replace(
+            lost_update.quitting(editors=1), make_world=_RaisesOnce), 4)
+    # Only False is a refusal: after the error the editor reads again, as
+    # the control does, and the sampler has no draw to give it.
+    run = scheduler.run(scenario, scheduler.ReplayPolicy((_E1,) * 4), _Told())
+    assert [step.tool for step in run.steps] == [
+        "read", "write_if", "read", "write_if"]
+    assert isinstance(run.steps[1].result, scheduler.Raised)
+    assert run.steps[3].result is True
+    assert run.draws == ()
+    # Beside another editor that wrote in between, it goes on with what
+    # it reads again, as the other editors do.
+    run = _erring_beside_another(lost_update.quitting())
+    assert run.steps[5] == scheduler.Step(
+        _E1, "write_if", {"version": 1, "lines": (_E2, _E1)}, True)
+    assert run.draws == ()
+
+
+@pytest.mark.parametrize("answer", [None, 0], ids=repr)
+def test_editor_that_may_stop_takes_only_false_for_a_refusal(answer):
+    scenario = _limited(
+        dataclasses.replace(
+            lost_update.quitting(editors=1),
+            make_world=_answers_once(answer)), 4)
+    # Neither None nor 0 is False: the editor reads again and draws
+    # nothing, as after an error.
+    run = scheduler.run(scenario, scheduler.ReplayPolicy((_E1,) * 4), _Told())
+    assert [step.tool for step in run.steps] == [
+        "read", "write_if", "read", "write_if"]
+    assert run.steps[1].result is answer
+    assert run.steps[3].result is True
+    assert run.draws == ()
+
+
+def test_builder_of_editors_that_may_stop_hands_on_the_weights():
+    control = _limited(lost_update.cas(), 6)
+    given = lost_update.quitting(2, *_SELDOM)
+    made = dataclasses.replace(
+        given,
+        agents=dict.fromkeys(
+            given.agents, lost_update.quitting_editor(*_SELDOM)))
+    # The right way first: 1 chance in 4, so q / 2 with q = 3/4.
+    for scenario in (given, made):
+        held = oracle.held_to(scenario, control)
+        assert solve.uniform(held) == Fraction(3, 8)
+    # With no weights given each way has the weight 1.
+    plain = oracle.held_to(lost_update.quitting(), control)
+    assert solve.uniform(plain) == Fraction(1, 4)
+
+
+def test_search_finds_an_editor_that_stopped_only_through_its_control():
+    plain = lost_update.quitting()
+    assert plain.name == "lost-update-quitting"
+    assert explore.explore(_limited(plain, 6), range(400)) is None
+    held = _limited(_held_quitting(2, *_EVEN), 6)
+    failed = [
+        seed for seed in range(400)
+        if explore.explore(held, [seed]) is not None]
+    # The uniform value is 1/4, so 100 of 400 seeds are expected, give or
+    # take 9.
+    assert len(failed) == 105
+    failure = explore.explore(held, range(400))
+    assert failure.seed == failed[0] == 6
+    run = failure.result
+    # Both read, one writes, the other is refused, draws and stops.
+    assert len(run.steps) == 4
+    (draw,) = run.draws
+    assert (draw.value, draw.step) == ("stop", 4)
+    assert draw.request == (("read", 1), ("stop", 1))
+    first = run.steps[2].agent
+    assert run.violation == scheduler.Violation(
+        "control-outcome",
+        f"the run left (1, ({first!r},), ({first!r},)), which no serial "
+        "order of 'lost-update-cas' leaves", 4)
+    text = tracefile.dumps(held, run)
+    assert tracefile.replay(held, tracefile.loads(text)) == run

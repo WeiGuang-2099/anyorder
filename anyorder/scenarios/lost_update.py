@@ -14,12 +14,14 @@ line of its own, as these do. It does not see an editor that stops after a
 refused write: no line is lost, one was never added. The
 serial-equivalence oracle sees that.
 
-Three more editors are stand-ins for a model: scripted editors that draw
+Four more editors are stand-ins for a model: scripted editors that draw
 what they do next, at each decision, from two ways with a weight each.
 The first way is the control's and the second is a mistake. One chooses
 its write after each read, one answers a refused write with the naive
-write, and one answers it by asking again at the next version. Each makes
-a scenario with a bug, whose control is the compare-and-set editor.
+write, one answers it by asking again at the next version, and one stops
+after it. Each makes a scenario with a bug, whose control is the
+compare-and-set editor. The editor that stops loses no line, so the
+invariant passes it: oracle.held_to with the control sees it.
 """
 
 from __future__ import annotations
@@ -168,6 +170,31 @@ def guessing_editor(right: int, wrong: int) -> scheduler.Agent:
     return editor
 
 
+def quitting_editor(right: int, wrong: int) -> scheduler.Agent:
+    """Gives an editor that may stop after a refused write.
+
+    After each refusal it draws whether it reads again or stops, and its
+    line is then never added.
+
+    Args:
+        right: The weight of reading again at each draw.
+        wrong: The weight of stopping.
+    """
+    request = (("read", right), ("stop", wrong))
+
+    async def editor(ctx: scheduler.AgentContext) -> None:
+        while True:
+            version, lines = await ctx.call("read")
+            wrote = await ctx.call(
+                "write_if", version=version, lines=(*lines, ctx.name))
+            if wrote is True:
+                return
+            if wrote is False and await ctx.draw(request) == "stop":
+                return
+
+    return editor
+
+
 def no_line_lost(document: Document) -> str | None:
     """Fails when a line the document once held is no longer in it."""
     lost = [line for line in document.held if line not in document.lines]
@@ -241,6 +268,22 @@ def guessing(
     """
     return _scenario(
         "lost-update-guessing", guessing_editor(right, wrong), editors)
+
+
+def quitting(
+    editors: int = 2, right: int = 1, wrong: int = 1
+) -> scheduler.Scenario:
+    """A stand-in: editors that draw what they do after a refused write.
+
+    No run of it breaks the invariant.
+
+    Args:
+        editors: How many editors.
+        right: The weight of reading again at each draw.
+        wrong: The weight of stopping.
+    """
+    return _scenario(
+        "lost-update-quitting", quitting_editor(right, wrong), editors)
 
 
 def _scenario(
