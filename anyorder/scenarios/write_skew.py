@@ -18,6 +18,11 @@ that reads the entries one at a time.
 The invariant asks that somebody is on call. That is a rule for a rota that
 starts with somebody on call, and a scenario is built with one doctor at
 least.
+
+One more doctor is a stand-in for a model: it reads the rota and, if it
+may leave, draws how, the one call that looks at the others or the naive
+call, each with a weight. It makes a scenario with a bug, whose control is
+the atomic doctor.
 """
 
 from __future__ import annotations
@@ -113,6 +118,31 @@ async def atomic_doctor(ctx: scheduler.AgentContext) -> None:
     await ctx.call("leave_if_covered", person=ctx.name)
 
 
+def choosing_doctor(right: int, wrong: int) -> scheduler.Agent:
+    """Gives a doctor that reads the rota and then chooses how it leaves.
+
+    If the rota lets it leave, it draws the call that looks at the others
+    or the naive call. A doctor that may not leave, or that is declined,
+    stops.
+
+    Args:
+        right: The weight of the call that looks at the others.
+        wrong: The weight of the naive call.
+    """
+    request = (("leave_if_covered", right), ("leave", wrong))
+
+    async def doctor(ctx: scheduler.AgentContext) -> None:
+        rota = await ctx.call("read")
+        if not _may_leave(rota, ctx.name):
+            return
+        if await ctx.draw(request) == "leave":
+            await ctx.call("leave", person=ctx.name)
+        else:
+            await ctx.call("leave_if_covered", person=ctx.name)
+
+    return doctor
+
+
 def someone_on_call(rota: Rota) -> str | None:
     """Fails when nobody is on call."""
     if any(on_call for _, on_call in rota.entries.values()):
@@ -152,6 +182,23 @@ def atomic(doctors: int = 2) -> scheduler.Scenario:
         ValueError: Fewer than 1 doctor was asked for.
     """
     return _scenario("write-skew-atomic", atomic_doctor, doctors)
+
+
+def choosing(
+    doctors: int = 2, right: int = 1, wrong: int = 1
+) -> scheduler.Scenario:
+    """A stand-in: doctors that read the rota and draw how they leave.
+
+    Args:
+        doctors: How many doctors.
+        right: The weight of the call that looks at the others.
+        wrong: The weight of the naive call.
+
+    Raises:
+        ValueError: Fewer than 1 doctor was asked for.
+    """
+    return _scenario(
+        "write-skew-choosing", choosing_doctor(right, wrong), doctors)
 
 
 def _scenario(

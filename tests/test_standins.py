@@ -4,8 +4,8 @@ A count of the tests' own comes first, over every schedule and every
 outcome of every draw. The stand-ins of the lost update follow: with two
 editors each value is worked out by hand, and with three it is held
 against that count. Then a seeded search, a trace file written by hand
-and weights that no draw takes. The stand-in of the oversell comes after
-them, in the same order.
+and weights that no draw takes. The stand-ins of the oversell and of the
+write skew come after them, in the same order.
 """
 
 import dataclasses
@@ -21,6 +21,7 @@ from anyorder import solve
 from anyorder import tracefile
 from anyorder.scenarios import lost_update
 from anyorder.scenarios import oversell
+from anyorder.scenarios import write_skew
 
 Fraction = fractions.Fraction
 
@@ -34,6 +35,7 @@ _WEIGHT_IDS = ["one-in-two", "nine-in-ten", "one-in-four"]
 
 _E1, _E2 = "editor-1", "editor-2"
 _B1, _B2 = "buyer-1", "buyer-2"
+_D1, _D2 = "doctor-1", "doctor-2"
 # A failure of two editors that choose their write, as a trace file holds
 # it: line 1 opens it, each editor reads the empty document and draws
 # right after, editor-1 writes with the compare-and-set, and editor-2
@@ -710,3 +712,126 @@ def test_best_scheduler_lets_a_reserve_come_before_a_naive_order():
     assert run.violation.step == 5
     text = tracefile.dumps(scenario, run)
     assert tracefile.replay(scenario, tracefile.loads(text)) == run
+
+
+@pytest.mark.parametrize(
+    "weights,uniform,adaptive,round_robin",
+    [
+        (_EVEN, Fraction(1, 4), Fraction(3, 4), Fraction(1, 2)),
+        (_MOSTLY, Fraction(1, 20), Fraction(19, 100), Fraction(1, 10)),
+        (_SELDOM, Fraction(3, 8), Fraction(15, 16), Fraction(3, 4)),
+    ],
+    ids=_WEIGHT_IDS)
+def test_two_doctors_that_choose_leave_nobody_on_call_as_worked_out(
+    weights, uniform, adaptive, round_robin
+):
+    scenario = write_skew.choosing(2, *weights)
+    # A doctor reads the rota and, if it may leave, draws how: the one
+    # call that checks the others with a chance of p, the naive call
+    # with q = 1 - p. The naive call takes the doctor off call whoever
+    # is left, and the other is declined once nobody else is on call. So
+    # nobody is on call when both have read a full rota and either both
+    # are naive, or one is and the other's call comes before it.
+    # * Uniform. X reads first, and its next call waits beside the
+    #   other's read. With 1/2 that call comes first, and the other
+    #   reads that it is alone and stays. With 1/2 both have read a full
+    #   rota: both are naive with q * q, and one is with 2 * p * q,
+    #   where the other's call comes first with 1/2. That is
+    #   q * q + p * q = q, so q / 2.
+    # * Adaptive. The scheduler lets both read and has seen both draws.
+    #   Unless both check, it lets the naive call come last: 1 - p * p.
+    # * Clairvoyant. A doctor draws only where it has read a full rota,
+    #   so the same two draws decide: 1 - p * p.
+    # * Round robin. Both read, doctor-1 leaves, and doctor-2 leaves as
+    #   well if it is naive: q.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == adaptive
+    assert solve.clairvoyant(scenario) == adaptive
+    assert solve.round_robin(scenario) == round_robin
+    # One after another, the second doctor reads that it is alone.
+    assert _serial_values(scenario) == {0}
+    # Two reads, two draws and a call each.
+    assert _counted(scenario) == (uniform, adaptive, 6)
+
+
+@pytest.mark.parametrize(
+    "weights,uniform,adaptive",
+    [
+        (_EVEN, Fraction(11, 36), Fraction(7, 8)),
+        (_MOSTLY, Fraction(11, 180), Fraction(271, 1000)),
+        (_SELDOM, Fraction(11, 24), Fraction(63, 64)),
+    ],
+    ids=_WEIGHT_IDS)
+def test_values_of_three_doctors_are_those_of_the_tests_own_count(
+    weights, uniform, adaptive
+):
+    scenario = write_skew.choosing(3, *weights)
+    # The uniform value is held against the count of every run. For the
+    # adaptive one the scheduler lets all three read a full rota and has
+    # seen their draws. If one is naive it lets the others leave first,
+    # each while somebody is still on call, and the naive call takes the
+    # last doctor off call: 1 - p ** 3.
+    assert solve.uniform(scenario) == uniform
+    assert solve.adaptive(scenario).value == adaptive
+    # Three reads, three draws and a call each.
+    assert _counted(scenario) == (uniform, adaptive, 9)
+    assert _serial_values(scenario) == {0}
+
+
+def test_doctor_that_has_nothing_to_choose_draws_nothing_and_stops():
+    scenario = write_skew.choosing()
+    # One after another: doctor-1 reads a full rota, draws and leaves,
+    # and doctor-2 reads that it is alone and stops with no draw.
+    run = scheduler.run(
+        scenario, scheduler.ReplayPolicy((_D1, _D1, _D2)),
+        _Told("leave_if_covered"))
+    assert [(step.agent, step.tool) for step in run.steps] == [
+        (_D1, "read"), (_D1, "leave_if_covered"), (_D2, "read")]
+    assert [(draw.agent, draw.step) for draw in run.draws] == [(_D1, 1)]
+    # Both read a full rota and draw the call that looks at the others.
+    # The second is declined, and its doctor makes no further call.
+    run = scheduler.run(
+        scenario, scheduler.ReplayPolicy((_D1, _D2, _D1, _D2)),
+        _Told("leave_if_covered", "leave_if_covered"))
+    assert [(step.tool, step.result) for step in run.steps[2:]] == [
+        ("leave_if_covered", True), ("leave_if_covered", False)]
+    assert run.violation is None
+
+
+def test_builder_of_doctors_hands_on_the_weights_as_they_are_given():
+    given = write_skew.choosing(2, *_SELDOM)
+    made = dataclasses.replace(
+        given,
+        agents=dict.fromkeys(
+            given.agents, write_skew.choosing_doctor(*_SELDOM)))
+    # The right way first: 1 chance in 4, so q / 2 with q = 3/4.
+    assert solve.uniform(made) == solve.uniform(given) == Fraction(3, 8)
+    # With no weights given each way has the weight 1.
+    assert solve.uniform(write_skew.choosing()) == Fraction(1, 4)
+
+
+def test_best_scheduler_lets_the_naive_doctor_leave_last():
+    scenario = write_skew.choosing()
+    assert scenario.name == "write-skew-choosing"
+    run = solve.adaptive(scenario).failure
+    # Both read a full rota. doctor-1 drew the call that checks and
+    # doctor-2 the naive one, so doctor-1 leaves while doctor-2 is on
+    # call, and doctor-2 leaves after it.
+    assert run.schedule == (_D1, _D2, _D1, _D2)
+    assert [(draw.agent, draw.value, draw.step) for draw in run.draws] == [
+        (_D1, "leave_if_covered", 1), (_D2, "leave", 2)]
+    for draw in run.draws:
+        assert draw.request == (("leave_if_covered", 1), ("leave", 1))
+    # The wrong way is the naive call, which asks nothing.
+    assert run.steps[2:] == (
+        scheduler.Step(_D1, "leave_if_covered", {"person": _D1}, True),
+        scheduler.Step(_D2, "leave", {"person": _D2}, None))
+    assert run.violation.invariant == "someone-on-call"
+    assert run.violation.step == 4
+    text = tracefile.dumps(scenario, run)
+    assert tracefile.replay(scenario, tracefile.loads(text)) == run
+
+
+def test_rota_of_doctors_that_choose_needs_a_doctor():
+    with pytest.raises(ValueError, match="at least 1 doctor, not 0"):
+        write_skew.choosing(doctors=0)
